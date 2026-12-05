@@ -1,129 +1,82 @@
 # personal-pin
 
-Claude Code plugin and selective local MITM proxy that pins **Artifacts** (`/artifacts`, `claude-artifacts`, `Claude_Docs`) and **Remote Control** (`/rc`, `rc`, `--remote-control`) to one configured Claude account, while keeping **inference** (`POST /v1/messages`) and token quotas on the active session account (`work`, `client-a`, `personal`, or `default`).
+Use Claude Code with a work or client account while keeping all your Artifacts (`/artifacts`, `Claude_Docs`) and Remote Control (`/rc`, `rc`) consolidated on your personal Claude account — without burning personal inference quota or hitting cross-org thinking errors.
 
-Keeping inference on the session account avoids cross-organization thinking-signature errors (`Claude can't use thinking from another organization`) and preserves per-account usage limits, while keeping all your shared Artifacts and Remote Control sessions consolidated under one account.
+`personal-pin` runs a selective local MITM proxy (`127.0.0.1:43118`) and Claude Code hook module: inference (`POST /v1/messages`) stays untouched on the active session account, while Artifact and Remote Control routes are pinned to your configured `targetAccount`.
 
-## Support & Compatibility Matrix
+## Quick Start
 
-| Platform / Runtime | Status | Details |
-| :--- | :--- | :--- |
-| **Linux** | Supported | Reads `.credentials.json` + XDG state (`~/.local/state/personal-pin`); trusts the local CA via `trust anchor` (Arch/Fedora/RHEL), `update-ca-certificates` (Debian/Ubuntu), or `NODE_EXTRA_CA_CERTS`. |
-| **macOS** | Supported | Auto-reads and refreshes Keychain credentials (`"Claude Code-credentials"`) for the `default` account; named `CLAUDE_CONFIG_DIR` accounts on macOS require `.credentials.json` or pinning `default`; trusts the local CA via `~/Library/Keychains/login.keychain-db` or `NODE_EXTRA_CA_CERTS`. |
-| **Windows** | Not supported | Fails cleanly on `win32` (`setup` reports unsupported platform). |
-| **Runtime** | Required | **Node.js `>= 22.21.0`** (`NODE_USE_ENV_PROXY=1`), **`openssl`** on `PATH`, and **Claude Code CLI `>= 2.1.293`** (local CLI plugin; `claude.ai` web catalog disallows `bin/`). |
-
-## Prerequisites
-
-- **Node.js `>= 22.21.0`** (required for `NODE_USE_ENV_PROXY=1` built-in proxy support)
-- **`openssl`** available on `PATH` (used to generate the local EC P-256 CA and leaf certificates)
-- **Claude Code CLI `>= 2.1.293`** (required for `hooks/hooks.json` `modules` plugin hooks; single-step `/plugin install` requires `>= 2.1.275`; local CLI plugin only — `claude.ai` web catalog disallows `bin/`)
-- **Linux or macOS** (Windows is not supported)
-
-## Quick Start (2-minute setup)
-
-1. **Install the plugin**:
+1. **Install the plugin** (inside Claude Code `>= 2.1.275`, or load from a local clone):
    ```bash
-   # Inside Claude Code (>= 2.1.275)
+   # Inside Claude Code:
    /plugin install personal-pin --marketplace flaviomartil/personal-pin
    ```
-   Or load directly from a local clone:
+   Or test directly from a local clone:
    ```bash
    git clone https://github.com/flaviomartil/personal-pin.git
    cd personal-pin
    claude --plugin-dir .
    ```
 
-2. **Trust the local MITM CA in one command**:
-   Run the one-command setup in your terminal (choose `--shell` to add `NODE_EXTRA_CA_CERTS` to `~/.zshrc` or `~/.bashrc`, or `--system` for the OS trust store):
-   ```bash
-   node ./bin/pin-daemon.mjs setup --shell
-   # Or, if personal-pin is linked on PATH:
-   personal-pin setup --shell
-   # Or install into the OS trust store (macOS login Keychain / Linux CA store instructions):
-   node ./bin/pin-daemon.mjs setup --system
-   ```
-   Then **restart your terminal and Claude Code** so the parent process picks up the CA trust. Inside any Claude Code session, you can also run `/personal-pin setup` to print copy-paste setup commands without modifying files.
+2. **Trust the local CA once**:
+   - **Installed via `/plugin install`**: open Claude Code (your first session stays in safe pass-through mode without breaking TLS) and run:
+     ```text
+     /personal-pin setup
+     ```
+     Copy and run the printed `node ... setup --shell` (or `--system`) command in your terminal, then **restart your terminal and Claude Code**.
+   - **Running from a local clone**: trust the CA before starting (or restart afterward):
+     ```bash
+     node ./bin/pin-daemon.mjs setup --shell   # adds NODE_EXTRA_CA_CERTS to ~/.zshrc or ~/.bashrc
+     # Or install into the OS trust store:
+     node ./bin/pin-daemon.mjs setup --system
+     ```
+     Then **restart your terminal and Claude Code** so Node.js picks up the trusted CA.
 
-3. **Run 2 accounts natively without external wrappers**:
-   Keep your personal Claude account logged in as `default` in `~/.claude` (`targetAccount: "default"` is the plugin default), and launch work sessions with `CLAUDE_CONFIG_DIR`:
+3. **Run 2 accounts natively**:
+   Keep your personal account logged in as `default` (`~/.claude`, the default `targetAccount`), and launch work or client sessions with `CLAUDE_CONFIG_DIR`:
    ```bash
    CLAUDE_CONFIG_DIR=~/.claude/accounts/work claude
    ```
-   Your `work` session sends inference (`POST /v1/messages`) on your work quota and organization, while Artifacts and Remote Control (`/rc` or typing `rc`) stay pinned to your `default` personal account.
+   Your `work` session uses your work quota and organization for `POST /v1/messages`, while Artifacts and Remote Control (`/rc` or typing `rc`) stay pinned to `default`.
 
-## Plugin Validation
+## Everyday Commands
 
-Validate the plugin manifest and hook module locally with:
+Run these inside any Claude Code session:
 
-```bash
-claude plugin validate .
-```
+| Command | Action |
+| :--- | :--- |
+| `/personal-pin status` | Show live proxy state, pinned account, CA trust status, and route counters. |
+| `/personal-pin all-to-one` | Pin Artifact writes to `targetAccount`; fall back across accounts on reads *(default)*. |
+| `/personal-pin all-to-all` | Keep Artifact writes on the active session account; fall back across accounts on reads. |
+| `/personal-pin one-to-one` | Strictly use `targetAccount` for both Artifact reads and writes (no fallback). |
+| `/personal-pin off` | Pass-through Artifact routes on the active session account (keeps `/rc` pinned if enabled). |
+| `/personal-pin setup` | Print non-mutating CA trust checks and copy-paste terminal `setup` commands. |
+| `/personal-pin restart` | Restart the daemon with current `userConfig` and enable proxy routing when CA is trusted. |
+| `rc` *(or `/rc`)* | Type `rc` alone in chat (or `/personal-pin rc` / `/rc`) to launch Remote Control on `targetAccount`. |
 
-> **Note on `claude.ai` directory validation**: `claude plugin validate` reports informational warnings that `claude.ai` catalog submissions disallow `bin/` (`bin/pin-daemon.mjs`) and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally as a local CLI plugin without moving it.
+Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/personal-pin json`, and `/personal-pin help` (flags starting with `-` are rejected in chat).
 
-## Trusting the Local MITM CA
+**Artifact modes at a glance:**
+- **`all-to-one`** *(default)* — reads fall back across accounts on `403`/`404`; writes stay strictly on `targetAccount` (failing closed with `503` if pinned credentials are missing).
+- **`all-to-all`** — reads fall back across accounts on `403`/`404`; writes stay on the active session account.
+- **`one-to-one`** — both reads and writes use only `targetAccount` with no fallback.
+- **`off`** — pass-through for all Artifact routes on the active session account.
 
-On first start (or when running `setup` / `trust-ca`), `pin-daemon.mjs` generates a standalone local EC P-256 Certificate Authority at:
+## Support & Requirements
 
-```text
-$XDG_STATE_HOME/personal-pin/certs/ca.pem   (default: ~/.local/state/personal-pin/certs/ca.pem)
-```
+| Platform / Runtime | Status | Details |
+| :--- | :--- | :--- |
+| **Linux** | ✅ Supported | Reads `.credentials.json` + XDG state (`~/.local/state/personal-pin`); trusts the local CA via `NODE_EXTRA_CA_CERTS`, `trust anchor` (Arch/Fedora/RHEL), or `update-ca-certificates` (Debian/Ubuntu). |
+| **macOS** | ✅ Supported | Keychain auto-read/refresh (`"Claude Code-credentials"`) works for the `default` account; named `CLAUDE_CONFIG_DIR` accounts on macOS require `.credentials.json` or pinning `default`. Trusts CA via `NODE_EXTRA_CA_CERTS` or `~/Library/Keychains/login.keychain-db`. |
+| **Windows** | ❌ Not supported | Fails cleanly on `win32` (`setup` reports unsupported platform). |
+| **Runtime** | Required | **Node.js `>= 22.21.0`** (`NODE_USE_ENV_PROXY=1`), **`openssl`** on `PATH`, and **Claude Code CLI `>= 2.1.293`** (local CLI plugin only; `claude.ai` web catalog disallows `bin/`). |
 
-Because Node.js reads `NODE_EXTRA_CA_CERTS` at process startup, use `setup` to configure trust before starting Claude Code (or install the CA into your OS trust store):
+## Technical Reference
 
-```bash
-# Recommended: check prerequisites/CA status and append NODE_EXTRA_CA_CERTS to ~/.zshrc or ~/.bashrc
-node ./bin/pin-daemon.mjs setup --shell
+<details>
+<summary>Architecture, request routing, and sequence diagrams</summary>
 
-# Or configure/inspect OS trust store installation (macOS login.keychain-db, Linux trust anchor / update-ca-certificates)
-node ./bin/pin-daemon.mjs setup --system
-
-# Non-mutating check + copy-paste commands (also invoked by /personal-pin setup)
-node ./bin/pin-daemon.mjs setup --print
-
-# Print the CA path, trust status, and manual commands
-node ./bin/pin-daemon.mjs trust-ca
-```
-
-Manual shell profile line (`~/.zshrc` or `~/.bashrc`) if you prefer adding it by hand:
-
-```bash
-export NODE_EXTRA_CA_CERTS="${XDG_STATE_HOME:-$HOME/.local/state}/personal-pin/certs/ca.pem"
-```
-
-Manual OS trust store commands:
-
-- **macOS (login Keychain)**:
-  ```bash
-  security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/.local/state/personal-pin/certs/ca.pem
-  ```
-- **Linux (Debian/Ubuntu)**:
-  ```bash
-  sudo cp ~/.local/state/personal-pin/certs/ca.pem /usr/local/share/ca-certificates/personal-pin.crt
-  sudo update-ca-certificates
-  ```
-- **Linux (Fedora/RHEL/Arch)**:
-  ```bash
-  sudo trust anchor ~/.local/state/personal-pin/certs/ca.pem
-  ```
-
-At `session.start`, `hooks/register.ts` also propagates `NODE_EXTRA_CA_CERTS` (if not already set) to child Bash tools and MCP servers spawned inside the session, checks whether the CA is trusted in either the environment (`caTrustedInEnv`) or the OS trust store (`caTrustedInOs`), and surfaces a toast/log hint recommending `personal-pin setup --shell` (or `/personal-pin setup`) if neither is configured.
-
-## Features
-
-- **4 Artifact Routing Modes (with live hot-reload)**:
-  - `all-to-one` (default): reads (`GET`/`HEAD` and read-only MCP `tools/call` payloads) try the pinned account first and automatically fall back on `403`/`404` to the active session token and other discovered logged-in accounts; writes, deployments, uploads, and shares (`POST`/`PUT`/`PATCH`/`DELETE` and mutating MCP calls) are strictly pinned to `targetAccount` (failing closed with `503` if pinned credentials are missing).
-  - `all-to-all`: reads try the active session account first and fall back on `403`/`404` to the pinned account and other discovered accounts; writes stay on the active session account.
-  - `one-to-one`: both reads and writes use only the pinned account, with no fallback.
-  - `off`: pass-through for all artifact routes on the active session account (while still pinning `/rc` if `pinRemoteControl` is enabled).
-- **Remote Control Pinning (`/rc` and `rc`)**: Remote Control routes (`/v1/environments/bridge`, `/v1/environments/*`, `/v1/sessions*`, `/v2/session_ingress*`, `/v1/code/*` excluding `worker_jwt` worker transport) are authenticated with the pinned account so you can open and control sessions from your personal Claude web/mobile app (`you@example.com`).
-- **Chat `rc` Shortcut**: Typing `rc` as a prompt is intercepted by `prompt.submit`, launches `/remote-control` via `$.command.run`, and drops the prompt before it reaches the model. (`/rc` and `/remote-control` work natively as Claude Code slash commands.)
-- **Inference Quota & Thinking Preservation**: `POST /v1/messages` always keeps the original active session `Authorization` header untouched.
-- **Dynamic Credential Reload & OAuth Single-Flight Refresh**: Reloads `.credentials.json` (and macOS Keychain on `darwin` for `default`) automatically on change and performs single-flight OAuth token refresh against `https://platform.claude.com/v1/oauth/token` with automatic `401` recovery.
-- **Direct Upstream by Default + Optional Proxy Chaining**: Connects directly to Anthropic upstream servers by default (`upstreamDirect: true`), with optional HTTP `CONNECT` upstream proxy chaining via `--upstream-proxy-port` / `UPSTREAM_PROXY_PORT`.
-
-## Architecture
+### Architecture
 
 ```mermaid
 flowchart LR
@@ -138,7 +91,7 @@ flowchart LR
     end
 
     subgraph Creds["Local Credential Stores"]
-        DEF["~/.claude/.credentials.json\n(+ macOS Keychain fallback)"]
+        DEF["~/.claude/.credentials.json\n(+ macOS Keychain for default)"]
         MULTI["$CLAUDE_ACCOUNTS_DIR/<account>/\n.credentials.json + .claude.json"]
     end
 
@@ -149,7 +102,7 @@ flowchart LR
         OAUTH["platform.claude.com\nPOST /v1/oauth/token"]
     end
 
-    HOOK -->|"Sets HTTPS_PROXY & HTTP_PROXY = 127.0.0.1:43118"| CC
+    HOOK -->|"Sets HTTPS_PROXY & HTTP_PROXY when CA is trusted"| CC
     CC -->|"CONNECT api.anthropic.com / mcp-proxy.anthropic.com"| PIN
     DEF -.->|"Pinned & fallback tokens"| PIN
     MULTI -.->|"Named account tokens"| PIN
@@ -161,7 +114,7 @@ flowchart LR
     UP -.->|"Chained CONNECT"| API_MSG
 ```
 
-## Request Routing Flow
+### Request Routing Flow
 
 ```mermaid
 flowchart TD
@@ -189,7 +142,7 @@ flowchart TD
     UPSTREAM --> DEST(["Anthropic Cloud"])
 ```
 
-## Sequence Diagram (Artifacts and Remote Control)
+### Session & Request Sequence
 
 ```mermaid
 sequenceDiagram
@@ -204,7 +157,11 @@ sequenceDiagram
     CC->>Hook: session.start
     Hook->>Pin: bin/pin-daemon.mjs ensure --json
     Pin-->>Hook: Health JSON (ok: true, caCertPath, caTrusted)
-    Hook->>CC: Set HTTPS_PROXY, HTTP_PROXY, NODE_USE_ENV_PROXY=1
+    alt CA is trusted in env or OS store
+        Hook->>CC: Set HTTPS_PROXY, HTTP_PROXY, NODE_USE_ENV_PROXY=1
+    else CA not trusted yet
+        Hook-->>CC: Skip proxy env (safe pass-through) + toast/transcript setup command
+    end
 
     User->>CC: Ask coding question (POST /v1/messages)
     CC->>Pin: POST api.anthropic.com/v1/messages (Bearer work)
@@ -213,27 +170,68 @@ sequenceDiagram
 
     User->>CC: Create Artifact (/artifacts)
     CC->>Pin: POST mcp-proxy.anthropic.com/... (Bearer work)
-    Pin->>Pin: Swap Bearer to personal (targetAccount)
-    Pin->>Anth: POST mcp-proxy.anthropic.com/... (Bearer personal)
-    Anth-->>CC: Artifact created in personal account
+    Pin->>Pin: Swap Bearer to default (targetAccount)
+    Pin->>Anth: POST mcp-proxy.anthropic.com/... (Bearer default)
+    Anth-->>CC: Artifact created in targetAccount
 
     User->>CC: Type "rc" (or "/rc")
     CC->>Hook: prompt.submit (bare "rc") -> remote-control
     CC->>Pin: POST /v1/environments/bridge (Bearer work)
-    Pin->>Pin: Swap Bearer to personal (targetAccount)
-    Pin->>Anth: POST /v1/environments/bridge (Bearer personal)
-    Anth-->>CC: Remote Control session created under personal
+    Pin->>Pin: Swap Bearer to default (targetAccount)
+    Pin->>Anth: POST /v1/environments/bridge (Bearer default)
+    Anth-->>CC: Remote Control session created under targetAccount
 ```
 
-## Multi-Account Credentials
+</details>
 
-- **`default` account**: Reads `~/.claude/.credentials.json` and `~/.claude.json`. On macOS (`darwin`), if `~/.claude/.credentials.json` is missing, `pin-daemon.mjs` automatically reads and refreshes credentials stored in the macOS Keychain under service `"Claude Code-credentials"`.
-- **Named accounts** (for example `personal`, `work`, `client-a`): Resolved under `PERSONAL_PIN_ACCOUNTS_DIR` or `CLAUDE_ACCOUNTS_DIR` (defaults to `~/.claude/accounts/<account>/.credentials.json` and `.claude.json`). On macOS, named `CLAUDE_CONFIG_DIR` accounts require a `.credentials.json` file in that directory to be read or pinned (if you use Keychain-only storage, keep your personal account as `default` and launch other sessions via `CLAUDE_CONFIG_DIR=... claude`).
-- **Account naming rule**: Account names must match `/^[a-z0-9][a-z0-9._-]{0,63}$/i`. Symlinks inside account directories and credential files are rejected.
+<details>
+<summary>Manual CA trust & multi-account credentials</summary>
 
-## Plugin Configuration (`userConfig`)
+### Manual CA Trust
 
-Configure these fields in Claude Code (`/config` or `settings.json` under `pluginConfigs["personal-pin"]`):
+On first start (or on `setup` / `trust-ca`), `pin-daemon.mjs` generates an EC P-256 Certificate Authority at:
+
+```text
+$XDG_STATE_HOME/personal-pin/certs/ca.pem   (default: ~/.local/state/personal-pin/certs/ca.pem)
+```
+
+Because Node.js reads `NODE_EXTRA_CA_CERTS` at process startup, `hooks/register.ts` keeps the first session in safe pass-through (leaving `HTTPS_PROXY`/`HTTP_PROXY`/`NODE_USE_ENV_PROXY` unset) if the CA is not trusted yet, and propagates `NODE_EXTRA_CA_CERTS` to child tools/MCP servers once trust is configured.
+
+Manual shell profile line (`~/.zshrc` or `~/.bashrc`):
+
+```bash
+export NODE_EXTRA_CA_CERTS="${XDG_STATE_HOME:-$HOME/.local/state}/personal-pin/certs/ca.pem"
+```
+
+Manual OS trust store commands:
+
+- **macOS (login Keychain)**:
+  ```bash
+  security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db ~/.local/state/personal-pin/certs/ca.pem
+  ```
+- **Linux (Debian/Ubuntu)**:
+  ```bash
+  sudo cp ~/.local/state/personal-pin/certs/ca.pem /usr/local/share/ca-certificates/personal-pin.crt
+  sudo update-ca-certificates
+  ```
+- **Linux (Fedora/RHEL/Arch)**:
+  ```bash
+  sudo trust anchor ~/.local/state/personal-pin/certs/ca.pem
+  ```
+
+### Multi-Account Credentials
+
+- **`default` account**: Reads `~/.claude/.credentials.json` and `~/.claude.json`. On macOS (`darwin`), when `~/.claude/.credentials.json` is absent, `pin-daemon.mjs` automatically reads and refreshes credentials from the macOS Keychain service `"Claude Code-credentials"`.
+- **Named accounts** (for example `work`, `client-a`, `personal`): Resolved under `PERSONAL_PIN_ACCOUNTS_DIR` or `CLAUDE_ACCOUNTS_DIR` (default `~/.claude/accounts/<account>/.credentials.json` and `.claude.json`). On macOS, named `CLAUDE_CONFIG_DIR` accounts require a `.credentials.json` file in that directory to be read or pinned (if using Keychain-only storage, keep your personal account as `default` and launch other sessions via `CLAUDE_CONFIG_DIR=... claude`).
+- **Dynamic reload & OAuth refresh**: Watches `.credentials.json` (and macOS Keychain for `default`) for changes and performs single-flight OAuth token refresh against `https://platform.claude.com/v1/oauth/token` with automatic `401` recovery.
+- **Validation**: Account names must match `/^[a-z0-9][a-z0-9._-]{0,63}$/i`. Symlinks inside account directories and credential files are rejected.
+
+</details>
+
+<details>
+<summary>Plugin configuration (<code>userConfig</code>)</summary>
+
+Configure in Claude Code (`/config` or `settings.json` under `pluginConfigs["personal-pin"]`):
 
 | Field | Type | Default | Description |
 | :--- | :--- | :--- | :--- |
@@ -243,44 +241,42 @@ Configure these fields in Claude Code (`/config` or `settings.json` under `plugi
 | `artifactMode` | `string` | `"all-to-one"` | One of `"all-to-one"`, `"all-to-all"`, `"one-to-one"`, or `"off"`. |
 | `pinArtifacts` | `boolean` | `true` | Enable/disable artifact pinning (`false` forces `"off"`). |
 | `artifactReadFallback` | `boolean` | `true` | Fall back on `403`/`404` artifact reads across session and discovered accounts (`false` narrows `"all-to-one"` to `"one-to-one"`). |
-| `pinRemoteControl` | `boolean` | `true` | Pin Remote Control routes (`/v1/environments/bridge`, `/v1/sessions*`, `/v2/session_ingress*`) to `targetAccount`. |
+| `pinRemoteControl` | `boolean` | `true` | Pin Remote Control routes (`/v1/environments/bridge`, `/v1/sessions*`, `/v2/session_ingress*`, `/v1/code/*` excluding `worker_jwt`) to `targetAccount`. |
 
-## CLI and Slash Commands
+</details>
 
-### Terminal CLI
+<details>
+<summary>Terminal CLI & flags</summary>
 
 ```bash
-# Interactive mode selector (when running in a TTY)
+# Interactive mode selector (TTY) or usage
 node ./bin/pin-daemon.mjs
 
-# One-command CA trust setup (interactive in TTY, or explicit mode)
+# CA trust setup (interactive in TTY, or explicit mode)
 node ./bin/pin-daemon.mjs setup
 node ./bin/pin-daemon.mjs setup --shell
 node ./bin/pin-daemon.mjs setup --shell --rc ~/.zshrc
 node ./bin/pin-daemon.mjs setup --system --yes
 node ./bin/pin-daemon.mjs setup --print
 
-# Ensure daemon is running / restart / inspect status
-node ./bin/pin-daemon.mjs ensure --account personal --email you@example.com --port 43118
+# Daemon lifecycle & diagnostics
+node ./bin/pin-daemon.mjs ensure --account default --email you@example.com --port 43118
 node ./bin/pin-daemon.mjs restart
 node ./bin/pin-daemon.mjs status
 node ./bin/pin-daemon.mjs json
 node ./bin/pin-daemon.mjs trust-ca
+node ./bin/pin-daemon.mjs serve
 
-# Switch artifact mode live without restarting active sessions
-node ./bin/pin-daemon.mjs all-to-one
+# Live mode switching without restarting active sessions
+node ./bin/pin-daemon.mjs mode all-to-one
 node ./bin/pin-daemon.mjs all-to-all
-node ./bin/pin-daemon.mjs one-to-one
-node ./bin/pin-daemon.mjs off
 ```
 
-Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machine-readable JSON output.
-
-### CLI Flags
+Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machine-readable output.
 
 | Flag | Values | Description |
 | :--- | :--- | :--- |
-| `--shell` | Flag (`setup` only) | Idempotently write `export NODE_EXTRA_CA_CERTS=...` to your shell profile (`~/.zshrc` or `~/.bashrc`, or `--rc`). |
+| `--shell` | Flag (`setup` only) | Idempotently append `export NODE_EXTRA_CA_CERTS=...` to `~/.zshrc` or `~/.bashrc` (or `--rc`). |
 | `--system` | Flag (`setup` only) | Install the CA into the OS trust store (`login.keychain-db` on macOS with `--yes` or prompt; prints/applies `trust anchor` or `update-ca-certificates` on Linux). |
 | `--print` | Flag (`setup` only) | Non-mutating check: print platform/Node/`openssl` status, CA trust state, and copy-paste commands. |
 | `--rc <path>` | File path inside `$HOME` | Target shell profile path for `setup --shell` (non-symlink inside `$HOME`). |
@@ -292,28 +288,14 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `--pin-artifacts <0\|1>` | `0` or `1` | Enable or disable artifact pinning. |
 | `--artifact-read-fallback <0\|1>` | `0` or `1` | Enable or disable `403`/`404` read fallback. |
 | `--pin-rc <0\|1>` | `0` or `1` | Enable or disable Remote Control pinning. |
-| `--upstream-direct <0\|1>` | `0` or `1` | Send pinned RC/artifacts directly without upstream proxy (`1`, default) or route them via `--upstream-proxy-port` (`0`). |
+| `--upstream-direct <0\|1>` | `0` or `1` | Connect directly to Anthropic (`1`, default) or chain through `--upstream-proxy-port` (`0`). |
 | `--upstream-proxy-port <port>` | `0..65535` | Optional upstream HTTP `CONNECT` proxy port (`0` disables chaining). |
 | `--json` | Flag | Output JSON from `ensure`, `restart`, `status`, `setup`, or `trust-ca`. |
 
-### Claude Code Slash Command (`/personal-pin`) and `rc`
+</details>
 
-Inside any Claude Code session:
-
-- `/personal-pin status` — show live daemon status, CA trust info, and counters
-- `/personal-pin setup` — print non-mutating CA trust checks and copy-paste `setup --shell` / `--system` commands (`pin-daemon.mjs setup --print`)
-- `/personal-pin json` — print raw health JSON
-- `/personal-pin mode` — list artifact modes
-- `/personal-pin all-to-one` | `all-to-all` | `one-to-one` | `off` — switch mode live
-- `/personal-pin restart` — restart the daemon with current `userConfig`
-- `/personal-pin trust-ca` — print CA certificate path and trust commands
-- `/personal-pin rc` — trigger `/remote-control`
-- `/personal-pin help` — show slash-command help
-- Type `rc` (or `/rc`) in chat to trigger Remote Control on the pinned account.
-
-> For security, `/personal-pin` accepts positional subcommands only and rejects any argument starting with `-`.
-
-## Environment Variables
+<details>
+<summary>Environment variables</summary>
 
 | Variable | Default | Description |
 | :--- | :--- | :--- |
@@ -327,18 +309,24 @@ Inside any Claude Code session:
 | `PERSONAL_PIN_UPSTREAM_DIRECT` | `1` | Set `0` to route through an upstream HTTP proxy when `--upstream-proxy-port` is configured. |
 | `PERSONAL_PIN_UPSTREAM_PROXY_PORT` / `UPSTREAM_PROXY_PORT` | `0` | Optional upstream HTTP proxy port (`0` = disabled). |
 | `PERSONAL_PIN_UPSTREAM_CA_CERT` / `PERSONAL_PIN_UPSTREAM_CA_KEY` | unset | Optional custom upstream/MITM CA certificate and key paths. |
-| `PERSONAL_PIN_NODE` | unset | Explicit path to the `node` binary if `node` is not on the GUI session `PATH`. |
-| `NODE_EXTRA_CA_CERTS` | unset | Path to the local CA PEM so Node.js/Claude Code trusts the local MITM certificate. |
+| `PERSONAL_PIN_NODE` | unset | Explicit path to `node` if not on the GUI session `PATH`. |
+| `NODE_EXTRA_CA_CERTS` | unset | Path to the local CA PEM so Node.js/Claude Code trusts the MITM certificate. |
 
-## Security Model
+</details>
 
-- **Authenticated local control plane**: `/__personal_pin_health` (sensitive details) and `POST /__personal_pin_config` require a per-boot CSPRNG bearer token stored with `0600` permissions in the state directory (`timingSafeEqual` verification), `Host` allowlisting (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`), `Content-Type: application/json`, and `Origin` / `Sec-Fetch-Site` CSRF rejection.
-- **Port-squatter & PID protection**: `ensure` / `restart` verify control-plane token ownership and inspect `PID_FILE` + process command line before signaling (`pid > 1`), refusing to route through an unverified listener on the configured port.
-- **SSRF & tunnel isolation**: Non-intercepted `CONNECT` tunnels validate port `1..65535`, parse bracketed IPv6, and block loopback, link-local/IMDS (`169.254.0.0/16`), RFC1918, and ULA targets by default. Inside MITM TLS connections, inner `Host` headers must match the `CONNECT` target and `INTERCEPT_HOSTS`.
+<details>
+<summary>Security model</summary>
+
+- **Authenticated local control plane**: `/__personal_pin_health` (sensitive details) and `POST /__personal_pin_config` require a per-boot CSPRNG bearer token stored `0600` in the state directory (`timingSafeEqual`), `Host` allowlisting (`127.0.0.1:<port>`, `localhost:<port>`, `[::1]:<port>`), `Content-Type: application/json`, and `Origin` / `Sec-Fetch-Site` CSRF checks.
+- **Port-squatter & PID protection**: `ensure` / `restart` verify control-plane token ownership and inspect `PID_FILE` + process command line before signaling (`pid > 1`), refusing to route through an unverified listener.
+- **SSRF & tunnel isolation**: Non-intercepted `CONNECT` tunnels validate port `1..65535`, parse bracketed IPv6, and block loopback, link-local/IMDS (`169.254.0.0/16`), RFC1918, and ULA targets by default. Inner `Host` headers must match the `CONNECT` target and `INTERCEPT_HOSTS`.
 - **Canonical route matching & fail-closed pinning**: Paths are URL-decoded and normalized before classification; `..` traversal and ambiguous MCP tool names are rejected; pinned writes and `/rc` fail closed (`503`) if pinned credentials are unavailable rather than leaking active session tokens.
 - **Header & key hygiene**: `cookie`, foreign `x-organization-uuid`, and cross-account `x-trusted-device-token` headers are stripped on pinned requests; private keys are created `0600` inside `0700` directories; standalone local CA certificates are never added to upstream TLS trust roots.
 
-## Project Structure
+</details>
+
+<details>
+<summary>Project structure, plugin validation & testing</summary>
 
 ```text
 personal-pin/
@@ -358,18 +346,25 @@ personal-pin/
 └── tsconfig.json
 ```
 
-## Development and Testing
+Validate the plugin manifest and hook module:
 
-Run the daemon test suite with Node.js `>= 22.21.0`:
+```bash
+claude plugin validate .
+```
+
+> **Note**: `claude plugin validate` prints informational warnings that `claude.ai` catalog submissions disallow `bin/` and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally as a local CLI plugin.
+
+Run the automated test suite (`Node.js >= 22.21.0`):
 
 ```bash
 npm test
 ```
 
-Type-check `hooks/register.ts`:
-
-> `.claude-plugin/types/` is gitignored and generated locally by Claude Code (`>= 2.1.293`) when it loads the plugin. Load the plugin once with `claude --plugin-dir .` to generate `.claude-plugin/types/`, then run:
+Type-check `hooks/register.ts` (`.claude-plugin/types/` is gitignored and generated locally by Claude Code `>= 2.1.293` when loading via `claude --plugin-dir .`):
 
 ```bash
-npx tsc --noEmit
+npx tsc --noEmit -p tsconfig.json
+npx tsc --noEmit -p .claude-plugin/types/tsconfig.json
 ```
+
+</details>

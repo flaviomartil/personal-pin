@@ -61,6 +61,22 @@ function sanitizeOneLine(value: string): string {
   return value.replace(CONTROL_CHARS_GLOBAL_RE, " ").replace(/\s+/g, " ").trim();
 }
 
+function shellQuote(value: string): string {
+  return `'${value.replace(/'/g, "'\\''")}'`;
+}
+
+function parseHealthJson(rawStdout: string): Record<string, unknown> | null {
+  try {
+    const parsed: unknown = JSON.parse(rawStdout || "{}");
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return parsed as Record<string, unknown>;
+    }
+  } catch {
+    // Ignore invalid JSON; caller handles null health explicitly.
+  }
+  return null;
+}
+
 function normalizeArtifactMode(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const key = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
@@ -298,12 +314,41 @@ async function runDaemon(
   }
 }
 
+async function applyProxyEnvIfTrusted(
+  $: CoreEngineInterface,
+  cfg: ParsedPluginConfig,
+  health: Record<string, unknown>,
+): Promise<{ trusted: boolean; caCertPath: string }> {
+  const caCertPath = typeof health.caCertPath === "string" ? health.caCertPath : "";
+  const existingExtraCa = (await $.env.get("NODE_EXTRA_CA_CERTS").catch(() => undefined))?.trim() || "";
+  const existingSslCertFile = (await $.env.get("SSL_CERT_FILE").catch(() => undefined))?.trim() || "";
+
+  const caTrustedInSession =
+    health.caTrusted === undefined ||
+    health.caTrusted === true ||
+    health.caTrustedInOs === true ||
+    health.caTrustedInEnv === true ||
+    (caCertPath !== "" && (existingExtraCa === caCertPath || existingSslCertFile === caCertPath));
+
+  if (health.caTrusted === false && !caTrustedInSession && caCertPath) {
+    return { trusted: false, caCertPath };
+  }
+
+  await $.env.set("HTTPS_PROXY", cfg.proxyUrl);
+  await $.env.set("HTTP_PROXY", cfg.proxyUrl);
+  await $.env.set("NODE_USE_ENV_PROXY", "1");
+  if (!existingExtraCa && caCertPath) {
+    await $.env.set("NODE_EXTRA_CA_CERTS", caCertPath);
+  }
+  return { trusted: true, caCertPath };
+}
+
 async function runTextCommand(
   $: CoreEngineInterface,
   runtimeState: RuntimeState,
   label: string,
   args: readonly string[],
-  onSuccess?: () => Promise<void>,
+  onSuccess?: (res: ProcessRunResult, daemonPath: string) => Promise<string | void>,
 ): Promise<CommandRunResult> {
   const daemonPath = `${$.plugin.root}/bin/pin-daemon.mjs`;
   try {
@@ -312,7 +357,10 @@ async function runTextCommand(
     if (res.exitCode !== 0) {
       return { text: output || `[personal-pin] Command "${label}" failed with exit code ${res.exitCode}.` };
     }
-    if (onSuccess) await onSuccess();
+    if (onSuccess) {
+      const customText = await onSuccess(res, daemonPath);
+      if (customText !== undefined) return { text: customText };
+    }
     return { text: output || "[personal-pin] No response from daemon." };
   } catch (err) {
     const errMsg = `[personal-pin] Failed to run "${label}": ${sanitizeOneLine(String(err))}`;
@@ -358,16 +406,7 @@ export const register: Register = (on, options) => {
         return next(event);
       }
 
-      let health: Record<string, unknown> | null = null;
-      try {
-        const parsed: unknown = JSON.parse(res.stdout || "{}");
-        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-          health = parsed as Record<string, unknown>;
-        }
-      } catch {
-        health = null;
-      }
-
+      const health = parseHealthJson(res.stdout);
       if (!health || health.ok !== true) {
         const msg = `[personal-pin] Local proxy health check failed on 127.0.0.1:${cfg.proxyPort}; proxy environment variables were not set.`;
         $.ui.toast(msg, { timeoutMs: 8000 });
@@ -375,27 +414,11 @@ export const register: Register = (on, options) => {
         return next(event);
       }
 
-      await $.env.set("HTTPS_PROXY", cfg.proxyUrl);
-      await $.env.set("HTTP_PROXY", cfg.proxyUrl);
-      await $.env.set("NODE_USE_ENV_PROXY", "1");
-
-      const caCertPath = typeof health.caCertPath === "string" ? health.caCertPath : "";
-      const existingExtraCa = (await $.env.get("NODE_EXTRA_CA_CERTS").catch(() => undefined))?.trim() || "";
-      const existingSslCertFile = (await $.env.get("SSL_CERT_FILE").catch(() => undefined))?.trim() || "";
-      if (!existingExtraCa && caCertPath) {
-        await $.env.set("NODE_EXTRA_CA_CERTS", caCertPath);
-      }
-
-      const caTrustedInSession =
-        health.caTrusted === true ||
-        health.caTrustedInOs === true ||
-        health.caTrustedInEnv === true ||
-        (caCertPath !== "" && (existingExtraCa === caCertPath || existingSslCertFile === caCertPath));
-
-      if (health.caTrusted === false && !caTrustedInSession && caCertPath) {
-        const caMsg = `[personal-pin] Local MITM CA is not trusted yet (${sanitizeOneLine(caCertPath)}). Run "personal-pin setup --shell" (or "/personal-pin setup") and restart Claude Code if TLS fails.`;
+      const trust = await applyProxyEnvIfTrusted($, cfg, health);
+      if (!trust.trusted) {
+        const caMsg = `[personal-pin] Local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node ${shellQuote(daemonPath)} setup --shell (or /personal-pin setup), then restart Claude Code.`;
         $.ui.toast(caMsg, { timeoutMs: 8000 });
-        $.ui.log(caMsg, { to: "debug" });
+        $.ui.log(caMsg, { to: "transcript" });
       }
     } catch (err) {
       const msg = `[personal-pin] Failed to start local proxy: ${sanitizeOneLine(String(err))}`;
@@ -512,10 +535,16 @@ export const register: Register = (on, options) => {
     }
 
     if (headRaw === "restart") {
-      return runTextCommand($, runtimeState, "restart", buildLifecycleArgs(cfg, "restart", false), async () => {
-        await $.env.set("HTTPS_PROXY", cfg.proxyUrl);
-        await $.env.set("HTTP_PROXY", cfg.proxyUrl);
-        await $.env.set("NODE_USE_ENV_PROXY", "1");
+      return runTextCommand($, runtimeState, "restart", buildLifecycleArgs(cfg, "restart", true), async (res, daemonPath) => {
+        const health = parseHealthJson(res.stdout);
+        if (!health || health.ok !== true) {
+          return `[personal-pin] Local proxy health check failed on 127.0.0.1:${cfg.proxyPort}; proxy environment variables were not set.`;
+        }
+        const trust = await applyProxyEnvIfTrusted($, cfg, health);
+        if (!trust.trusted) {
+          return `[personal-pin] Daemon restarted on ${cfg.proxyUrl}, but local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node ${shellQuote(daemonPath)} setup --shell (or /personal-pin setup), then restart Claude Code.`;
+        }
+        return `[personal-pin] Daemon restarted and active on ${cfg.proxyUrl} (${cfg.targetLabel}).`;
       });
     }
 

@@ -698,6 +698,21 @@ export function isCaTrustedInOs(caCertPath, opts = {}) {
   return false;
 }
 
+/** Merge the caller process's env CA trust state into a daemon health snapshot. */
+export function mergeCallerCaTrust(health, env = process.env) {
+  if (!health || typeof health !== "object" || health.ok === false) return health;
+  const callerEnvTrusted = health.caCertPath ? isCaTrustedInEnv(health.caCertPath, env) : false;
+  const caTrustedInEnv = Boolean(health.caTrustedInEnv || callerEnvTrusted);
+  const caTrustedInOs = Boolean(health.caTrustedInOs);
+  const caTrusted = Boolean(caTrustedInEnv || caTrustedInOs || health.caTrusted);
+  return {
+    ...health,
+    caTrusted,
+    caTrustedInEnv,
+    caTrustedInOs,
+  };
+}
+
 function runOpenssl(args, errPrefix) {
   const res = spawnSync("openssl", args, { encoding: "utf8" });
   if (res.error) {
@@ -3957,6 +3972,7 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
   chmodSync(stateDir, 0o700);
 
   const releaseLock = await acquireLockFile(lockFile);
+  const callerEnv = opts.env || process.env;
   try {
     const effectiveCfg = mergeSavedConfig(cfg, configFile);
     const tokenInfo = readControlTokenFile(tokenFile);
@@ -3999,9 +4015,9 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
               `Failed to apply config update to running daemon: ${sanitizeText(updated?.error || "no_response", 120)}`,
             );
           }
-          return updated;
+          return mergeCallerCaTrust(updated, callerEnv);
         }
-        return current;
+        return mergeCallerCaTrust(current, callerEnv);
       }
     }
 
@@ -4084,7 +4100,7 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
       const newToken = readControlTokenFile(tokenFile);
       if (newToken && newToken.port === effectiveCfg.port) {
         const res = await probeDaemonHealth(effectiveCfg.port, newToken.token, 300);
-        if (res.status === "ok") return res.health;
+        if (res.status === "ok") return mergeCallerCaTrust(res.health, callerEnv);
       }
       if (childExited) break;
     }
@@ -4235,7 +4251,7 @@ function formatHelp() {
   ].join("\n");
 }
 
-function formatTrustCaOutput(ca, trustState) {
+function formatTrustCaOutput(ca, trustState, cliCommand = resolveSetupCliCommand().cliCommand) {
   const safePath = sanitizeText(ca.caCertPath, 260);
   const inEnv =
     typeof trustState === "object" && trustState !== null
@@ -4249,8 +4265,8 @@ function formatTrustCaOutput(ca, trustState) {
     `  Trusted in OS store: ${inOs ? "YES" : "NO"}`,
     "",
     "Recommended one-command setup:",
-    "  personal-pin setup --shell     (add NODE_EXTRA_CA_CERTS to ~/.zshrc or ~/.bashrc)",
-    "  personal-pin setup --system    (configure or print OS trust store commands)",
+    `  ${cliCommand} setup --shell     (add NODE_EXTRA_CA_CERTS to ~/.zshrc or ~/.bashrc)`,
+    `  ${cliCommand} setup --system    (configure or print OS trust store commands)`,
     "",
     "To trust the local proxy CA manually for Claude Code / Node.js:",
     `  export NODE_EXTRA_CA_CERTS="${safePath}"`,
@@ -4286,6 +4302,47 @@ function commandExistsInPath(binName, env = process.env, accessFn = accessSync) 
     } catch {}
   }
   return false;
+}
+
+/** Quote a path or argument safely for POSIX shells using single quotes. */
+export function shellQuote(value) {
+  const str = String(value ?? "");
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error("Value contains unsupported control characters.");
+  }
+  return `'${str.replace(/'/g, "'\\''")}'`;
+}
+
+function isPluginCacheScriptPath(scriptPath) {
+  const normalized = String(scriptPath || "").replace(/\\/g, "/");
+  return /(?:^|\/)plugins\/cache(?:\/|$)/.test(normalized);
+}
+
+/** Resolve the copy-pasteable CLI invocation (`personal-pin` on PATH, or `node '<scriptPath>'`). */
+export function resolveSetupCliCommand({
+  scriptPath = fileURLToPath(import.meta.url),
+  env = process.env,
+  hasGlobalBin,
+  commandExistsFn = (bin, e) => commandExistsInPath(bin, e),
+} = {}) {
+  const cleanScript = sanitizeText(scriptPath || fileURLToPath(import.meta.url), 4096);
+  const invokedViaPluginCache = isPluginCacheScriptPath(cleanScript);
+  const globalBinAvailable =
+    hasGlobalBin !== undefined ? Boolean(hasGlobalBin) : Boolean(commandExistsFn("personal-pin", env));
+  if (!invokedViaPluginCache && globalBinAvailable) {
+    return {
+      cliCommand: "personal-pin",
+      hasGlobalBin: true,
+      invokedViaPluginCache: false,
+      scriptPath: cleanScript,
+    };
+  }
+  return {
+    cliCommand: `node ${shellQuote(cleanScript)}`,
+    hasGlobalBin: globalBinAvailable,
+    invokedViaPluginCache,
+    scriptPath: cleanScript,
+  };
 }
 
 function escapeShellDoubleQuoted(value) {
@@ -4523,10 +4580,18 @@ function buildSystemTrustPlan({
   };
 }
 
-function formatSetupPrintOutput(state) {
+/** Format the human-readable `setup --print` output with copy-pasteable CA trust commands. */
+export function formatSetupPrintOutput(state) {
   const safeCa = sanitizeText(state.caCertPath || "", 260);
   const safeRc = sanitizeText(state.shellRcPath || "", 260);
-  const safeScript = sanitizeText(state.scriptPath || "", 260);
+  const { cliCommand } = state.cliCommand
+    ? { cliCommand: String(state.cliCommand) }
+    : resolveSetupCliCommand({
+        scriptPath: state.scriptPath,
+        env: state.env,
+        hasGlobalBin: state.hasGlobalBin,
+        commandExistsFn: state.commandExistsFn,
+      });
   const lines = [
     "[personal-pin] Setup Check",
     `  Platform: ${sanitizeText(state.platform, 32)} (supported)`,
@@ -4539,12 +4604,10 @@ function formatSetupPrintOutput(state) {
     ...(safeRc ? [`  Detected shell profile: ${safeRc}`] : []),
     "",
     "Recommended one-command setup:",
-    "  personal-pin setup --shell",
-    ...(safeScript ? [`  node "${safeScript}" setup --shell`] : []),
+    `  ${cliCommand} setup --shell`,
     "",
     "Optional OS trust store setup:",
-    "  personal-pin setup --system",
-    ...(safeScript ? [`  node "${safeScript}" setup --system`] : []),
+    `  ${cliCommand} setup --system`,
     "",
     "Manual commands:",
     `  Shell profile${safeRc ? ` (${safeRc})` : ""}:`,
@@ -4692,6 +4755,7 @@ async function runSetupSystemMode({
   ca,
   caTrustedInEnv,
   caTrustedInOs,
+  cliCommand = "personal-pin",
   systemPlan,
   isTTY,
   jsonMode,
@@ -4707,7 +4771,7 @@ async function runSetupSystemMode({
   if (caTrustedInOs) {
     const nextSteps = caTrustedInEnv
       ? []
-      : ["If Node.js/Claude Code still reports TLS errors, also run: personal-pin setup --shell"];
+      : [`If Node.js/Claude Code still reports TLS errors, also run: ${cliCommand} setup --shell`];
     return emitSuccess(
       baseResult({ action: "system-already-trusted", nextSteps }),
       `[personal-pin] Local CA is already trusted in the ${platform} OS trust store: ${ca.caCertPath}\n`,
@@ -4733,7 +4797,7 @@ async function runSetupSystemMode({
         "[personal-pin] Run this command to add the local CA to your macOS login Keychain:",
         `  ${systemPlan.commands[0]}`,
         "",
-        "Or pass --yes to execute automatically: personal-pin setup --system --yes",
+        `Or pass --yes to execute automatically: ${cliCommand} setup --system --yes`,
         "Restart Claude Code afterwards.",
         "",
       ].join("\n");
@@ -4759,7 +4823,7 @@ async function runSetupSystemMode({
     const nextOsTrust = checkOsTrust();
     const nextSteps = [
       "Restart Claude Code to use the updated Keychain trust.",
-      ...(caTrustedInEnv ? [] : ["For Node.js CLI compatibility, you can also run: personal-pin setup --shell"]),
+      ...(caTrustedInEnv ? [] : [`For Node.js CLI compatibility, you can also run: ${cliCommand} setup --shell`]),
     ];
     const text = [
       `[personal-pin] Added local CA to macOS login Keychain: ${systemPlan.keychainPath}`,
@@ -4822,12 +4886,12 @@ async function runSetupSystemMode({
     const nextOsTrust = checkOsTrust();
     const nextSteps = [
       "Restart Claude Code.",
-      ...(caTrustedInEnv ? [] : ["For Node.js processes without --use-system-ca, also run: personal-pin setup --shell"]),
+      ...(caTrustedInEnv ? [] : [`For Node.js processes without --use-system-ca, also run: ${cliCommand} setup --shell`]),
     ];
     const text = [
       `[personal-pin] Installed local CA into Linux trust store via ${systemPlan.osTool}.`,
       `  OS trust verified: ${nextOsTrust ? "YES" : "NO"}`,
-      'Note: Node.js also needs NODE_EXTRA_CA_CERTS unless --use-system-ca is set; run "personal-pin setup --shell" if needed.',
+      `Note: Node.js also needs NODE_EXTRA_CA_CERTS unless --use-system-ca is set; run "${cliCommand} setup --shell" if needed.`,
       "",
     ].join("\n");
     return emitSuccess(
@@ -4845,7 +4909,7 @@ async function runSetupSystemMode({
     "[personal-pin] Run these commands with sudo to install the CA into your Linux trust store:",
     ...systemPlan.commands.map((cmd) => `  ${cmd}`),
     "",
-    'Tip: For user-level Node.js / Claude Code trust without sudo, run "personal-pin setup --shell".',
+    `Tip: For user-level Node.js / Claude Code trust without sudo, run "${cliCommand} setup --shell".`,
     "",
   ].join("\n");
   return emitSuccess(baseResult({ action: "system-instructions", nextSteps: systemPlan.commands }), text);
@@ -4867,6 +4931,13 @@ export async function runSetup(cfg = {}, deps = {}) {
   const isTTY = deps.isTTY !== undefined ? Boolean(deps.isTTY) : Boolean(process.stdin.isTTY && process.stdout.isTTY);
   const promptFn = deps.promptFn || ((q) => defaultSetupPrompt(q, process.stdin, process.stdout));
   const scriptPath = deps.scriptPath || fileURLToPath(import.meta.url);
+  const cliResolution = resolveSetupCliCommand({
+    scriptPath,
+    env,
+    hasGlobalBin: deps.hasGlobalBin,
+    commandExistsFn,
+  });
+  const cliCommand = cliResolution.cliCommand;
   const cwd = deps.cwd || process.cwd();
   const jsonMode = Boolean(cfg.json);
   const { emitSuccess, emitFailure } = createSetupEmitters({ jsonMode, writeOut, writeErr });
@@ -5007,8 +5078,8 @@ export async function runSetup(cfg = {}, deps = {}) {
 
   if (targetMode === "print") {
     const nextSteps = [
-      "personal-pin setup --shell",
-      "personal-pin setup --system",
+      `${cliCommand} setup --shell`,
+      `${cliCommand} setup --system`,
       `export NODE_EXTRA_CA_CERTS="${escapeShellDoubleQuoted(ca.caCertPath)}" # personal-pin`,
       ...systemPlan.commands,
     ];
@@ -5022,7 +5093,8 @@ export async function runSetup(cfg = {}, deps = {}) {
       caTrustedInEnv,
       caTrustedInOs,
       shellRcPath: bestEffortRc,
-      scriptPath,
+      scriptPath: cliResolution.scriptPath,
+      cliCommand,
       systemCommands: systemPlan.commands,
     })}\n`;
     return emitSuccess(baseResult({ action: "print", nextSteps }), text);
@@ -5039,6 +5111,7 @@ export async function runSetup(cfg = {}, deps = {}) {
       ca,
       caTrustedInEnv,
       caTrustedInOs,
+      cliCommand,
       systemPlan,
       isTTY,
       jsonMode,
@@ -5094,7 +5167,7 @@ async function applyModeChoice(mode, cfg, configFile = CONFIG_FILE, tokenFile = 
       savePersistedConfig(nextCfg, configFile);
     }
     process.stdout.write(
-      `[personal-pin] Artifact mode updated live: ${mode}\n${formatStatus(updated, nextCfg)}\n`,
+      `[personal-pin] Artifact mode updated live: ${mode}\n${formatStatus(mergeCallerCaTrust(updated), nextCfg)}\n`,
     );
     return;
   }
@@ -5261,7 +5334,7 @@ if (isMainEntry()) {
     }
   } else if (cfg.cmd === "ensure") {
     try {
-      const health = await ensureRunning(cfg, false);
+      const health = mergeCallerCaTrust(await ensureRunning(cfg, false));
       if (cfg.json) {
         process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
       } else {
@@ -5273,7 +5346,7 @@ if (isMainEntry()) {
     }
   } else if (cfg.cmd === "restart") {
     try {
-      const health = await ensureRunning(cfg, true);
+      const health = mergeCallerCaTrust(await ensureRunning(cfg, true));
       if (cfg.json) {
         process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
       } else {
@@ -5297,7 +5370,7 @@ if (isMainEntry()) {
       }
       process.exit(1);
     }
-    const health = probe.status === "ok" ? probe.health : null;
+    const health = probe.status === "ok" ? mergeCallerCaTrust(probe.health) : null;
     if (cfg.json) {
       process.stdout.write(`${JSON.stringify(health || { ok: false, port: effective.port }, null, 2)}\n`);
     } else {
@@ -5305,7 +5378,7 @@ if (isMainEntry()) {
     }
   } else if (cfg.cmd === "json") {
     try {
-      const health = await ensureRunning(cfg, false);
+      const health = mergeCallerCaTrust(await ensureRunning(cfg, false));
       process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
     } catch (err) {
       process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
