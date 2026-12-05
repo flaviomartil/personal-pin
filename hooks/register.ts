@@ -19,6 +19,19 @@ const MODE_ALIASES: Readonly<Record<string, string>> = {
   "pinned-only": "one-to-one",
   "uma-pra-uma": "one-to-one",
   "uma-para-uma": "one-to-one",
+  "read-only": "read-only",
+  readonly: "read-only",
+  ro: "read-only",
+  "so-ver": "read-only",
+  "somente-leitura": "read-only",
+  "no-upload": "read-only",
+  block: "block",
+  blocked: "block",
+  deny: "block",
+  none: "block",
+  bloqueado: "block",
+  bloquear: "block",
+  nenhum: "block",
   off: "off",
   native: "off",
   desligado: "off",
@@ -33,7 +46,7 @@ const COMMAND_USAGE = [
   "  setup                          Show copy-paste commands to trust the local MITM CA",
   "  json                           Output machine-readable daemon health JSON",
   "  mode                           Show available artifact modes",
-  "  mode <mode> | <mode>           Switch artifact mode live (all-to-one | all-to-all | one-to-one | off)",
+  "  mode <mode> | <mode>           Switch artifact mode live (all-to-one | all-to-all | one-to-one | read-only | block | off)",
   "  restart                        Restart the local daemon with current plugin settings",
   "  trust-ca                       Show the local CA path and trust instructions",
   "  rc                             Start Remote Control (/rc) on the pinned account",
@@ -104,6 +117,9 @@ function canonicalModeFromCommand(parts: readonly string[]): string | null {
 
 function formatStatusBadge(cfg: ParsedPluginConfig, mode: string): string {
   const targetShort = sanitizeOneLine(cfg.targetEmail || cfg.targetAccount);
+  if (mode === "block") {
+    return cfg.pinRemoteControl ? "personal-pin: block (rc pinned)" : "personal-pin: block";
+  }
   if (mode === "off") {
     return cfg.pinRemoteControl ? `personal-pin: ${targetShort} · off (rc pinned)` : "personal-pin: off";
   }
@@ -207,7 +223,7 @@ function parsePluginConfig(options: PluginOptions | undefined): ParsedPluginConf
           configuredArtifactMode = normalized;
         } else {
           configErrors.push(
-            `Invalid artifactMode "${sanitizeOneLine(trimmed)}": expected all-to-one, all-to-all, one-to-one, or off.`,
+            `Invalid artifactMode "${sanitizeOneLine(trimmed)}": expected all-to-one, all-to-all, one-to-one, read-only, block, or off.`,
           );
         }
       }
@@ -217,15 +233,18 @@ function parsePluginConfig(options: PluginOptions | undefined): ParsedPluginConf
   const pinArtifacts = options?.pinArtifacts !== false;
   const artifactReadFallback = options?.artifactReadFallback !== false;
   const pinRemoteControl = options?.pinRemoteControl !== false;
-  const effectiveArtifactMode = !pinArtifacts
-    ? "off"
-    : configuredArtifactMode !== ""
-      ? configuredArtifactMode === "all-to-one" && !artifactReadFallback
-        ? "one-to-one"
-        : configuredArtifactMode
-      : !artifactReadFallback
-        ? "one-to-one"
-        : "";
+  const effectiveArtifactMode =
+    configuredArtifactMode === "read-only" || configuredArtifactMode === "block"
+      ? configuredArtifactMode
+      : !pinArtifacts
+        ? "off"
+        : configuredArtifactMode !== ""
+          ? configuredArtifactMode === "all-to-one" && !artifactReadFallback
+            ? "one-to-one"
+            : configuredArtifactMode
+          : !artifactReadFallback
+            ? "one-to-one"
+            : "";
 
   return {
     targetAccount,
@@ -431,7 +450,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: "personal-pin",
       description: `Status and control for pinned Artifacts and Remote Control (/rc) on ${cfg.targetLabel}`,
-      argumentHint: "[status|setup|mode|all-to-one|all-to-all|one-to-one|off|rc|restart|trust-ca|json|help]",
+      argumentHint: "[status|setup|mode|all-to-one|all-to-all|one-to-one|read-only|block|off|rc|restart|trust-ca|json|help]",
     });
 
     if (cfg.configError) {
@@ -564,7 +583,7 @@ export const register: Register = (on, options) => {
         const canonical = normalizeArtifactMode(parts[1]);
         if (!canonical) {
           return {
-            text: `[personal-pin] Unknown artifact mode "${sanitizeOneLine(parts[1] || "")}". Valid modes: all-to-one, all-to-all, one-to-one, off.`,
+            text: `[personal-pin] Unknown artifact mode "${sanitizeOneLine(parts[1] || "")}". Valid modes: all-to-one, all-to-all, one-to-one, read-only, block, off.`,
           };
         }
         modeArgs.push(canonical);

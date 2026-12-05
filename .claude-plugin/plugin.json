@@ -45,12 +45,14 @@
     "artifactMode": {
       "type": "string",
       "title": "Artifact Pinning Mode",
-      "description": "Artifact routing mode: all-to-one (read all, write to pinned), all-to-all (read all, write to active session), one-to-one (pinned only), or off (pass-through).",
+      "description": "Optional artifact and file routing mode (default: all-to-one): all-to-one (read all, write to pinned), all-to-all (read all, write to active session), one-to-one (pinned only), read-only (opt-in: read artifacts only; block writes and /v1/files uploads locally), block (opt-in: block all artifact/file routes locally), or off (pass-through).",
       "default": "all-to-one",
       "options": [
         "all-to-one",
         "all-to-all",
         "one-to-one",
+        "read-only",
+        "block",
         "off"
       ]
     },

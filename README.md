@@ -49,6 +49,8 @@ Run these inside any Claude Code session:
 | `/personal-pin all-to-one` | Pin Artifact writes to `targetAccount`; fall back across accounts on reads *(default)*. |
 | `/personal-pin all-to-all` | Keep Artifact writes on the active session account; fall back across accounts on reads. |
 | `/personal-pin one-to-one` | Strictly use `targetAccount` for both Artifact reads and writes (no fallback). |
+| `/personal-pin read-only` | Opt-in: keep Artifact reads working; block Artifact writes, shares, and `/v1/files` uploads locally (`HTTP 403`). |
+| `/personal-pin block` | Opt-in: block all Artifact reads, writes, shares, and `/v1/files` uploads locally (`HTTP 403`; `/rc` still pins if enabled). |
 | `/personal-pin off` | Pass-through Artifact routes on the active session account (keeps `/rc` pinned if enabled). |
 | `/personal-pin setup` | Print non-mutating CA trust checks and copy-paste terminal `setup` commands. |
 | `/personal-pin restart` | Restart the daemon with current `userConfig` and enable proxy routing when CA is trusted. |
@@ -56,15 +58,22 @@ Run these inside any Claude Code session:
 
 Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/personal-pin json`, and `/personal-pin help` (flags starting with `-` are rejected in chat).
 
-**Artifact modes at a glance:**
+**Artifact modes at a glance** *(default is `all-to-one`; nothing is blocked unless you explicitly opt in to `read-only` or `block` via `/personal-pin`, the CLI, or `userConfig`)*:
 - **`all-to-one`** *(default)* — reads fall back across accounts on `403`/`404`; writes stay strictly on `targetAccount` (failing closed with `503` if pinned credentials are missing).
 - **`all-to-all`** — reads fall back across accounts on `403`/`404`; writes stay on the active session account.
 - **`one-to-one`** — both reads and writes use only `targetAccount` with no fallback.
-- **`off`** — pass-through for all Artifact routes on the active session account.
+- **`read-only`** *(opt-in)* — reads still work (`targetAccount` with fallback), while artifact writes, deployments, shares, and `/v1/files` uploads are blocked locally (`HTTP 403`).
+- **`block`** *(opt-in)* — blocks all artifact reads, writes, shares, and `/v1/files` uploads locally (`HTTP 403`); `/rc` still pins if enabled.
+- **`off`** — pass-through for all Artifact routes on the active session account (keeps `/rc` pinned if enabled).
+
+> **Enforcement Scope** *(opt-in `read-only` and `block` modes only; `all-to-one` remains default)*
+> - **`read-only`** blocks artifact writes, deployments, shares, and `/v1/files` uploads locally (`HTTP 403`) before anything leaves your machine, while keeping artifact reads working.
+> - **`block`** blocks all artifact reads, writes, shares, and `/v1/files` uploads locally (`HTTP 403`) with zero upstream traffic.
+> - **Normal chat inference** (`POST /v1/messages`, including local files read into chat context via Claude Code tools like `Read`) is not blocked, so coding sessions continue normally.
 
 > **How to tell it's working**
 > 1. **Live status line under the prompt:** Look directly below the Claude Code prompt for `personal-pin: <account> · all-to-one` (updates live when you switch modes with `/personal-pin <mode>`, or shows `personal-pin: setup needed (/personal-pin setup)` before the local CA is trusted).
-> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `artifacts`, and `rc` request counters.
+> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `artifacts`, `artifacts_blocked`, and `rc` request counters.
 
 ## Support & Requirements
 
@@ -131,16 +140,20 @@ flowchart TD
 
     TIPO -->|"HTTPS traffic via 127.0.0.1:43118"| HOST_CHECK{"Target host and route?"}
 
-    HOST_CHECK -->|"Artifact write / MCP mutation\n(POST/PUT/PATCH/DELETE)"| SWAP_ART["Inject pinned account Bearer\n(fail closed 503 if creds missing)"]
+    HOST_CHECK -->|"Artifact or /v1/files route\nwhen artifactMode = block"| LOCAL_403["Return local HTTP 403\n(zero upstream traffic)"]
+
+    HOST_CHECK -->|"Artifact write, /v1/files upload,\nnon-read/batch MCP POST, or WS upgrade\nwhen artifactMode = read-only"| LOCAL_403
+
+    HOST_CHECK -->|"Artifact write / MCP mutation\n(all-to-one, all-to-all, one-to-one, off)"| SWAP_ART["Route per artifactMode\n(pinned targetAccount, session, or pass-through)"]
     SWAP_ART --> UPSTREAM["Forward direct upstream\n(or via --upstream-proxy-port)"]
 
-    HOST_CHECK -->|"Artifact read / MCP read\n(GET/HEAD or read-only tools/call)"| READ_ART["Route per artifactMode:\nall-to-one | all-to-all | one-to-one | off"]
+    HOST_CHECK -->|"Artifact read / MCP read\n(GET/HEAD or read-only tools/call)"| READ_ART["Route per artifactMode:\nall-to-one | all-to-all | one-to-one | read-only | off"]
     READ_ART --> UPSTREAM
 
     HOST_CHECK -->|"api.anthropic.com\n/v1/environments/bridge\n/v1/sessions /v2/session_ingress"| SWAP_RC["Inject pinned account Bearer\n(fail closed 503 if creds missing)"]
     SWAP_RC --> UPSTREAM
 
-    HOST_CHECK -->|"api.anthropic.com\nPOST /v1/messages and pass-through"| KEEP_TOKEN["Keep original session Authorization\nand active org headers"]
+    HOST_CHECK -->|"api.anthropic.com\nPOST /v1/messages and pass-through\n(including GET/HEAD /v1/files unless block)"| KEEP_TOKEN["Keep original session Authorization\nand active org headers"]
     KEEP_TOKEN --> UPSTREAM
 
     UPSTREAM --> DEST(["Anthropic Cloud"])
@@ -242,8 +255,8 @@ Configure in Claude Code (`/config` or `settings.json` under `pluginConfigs["per
 | `targetAccount` | `string` | `"default"` | Account name under `CLAUDE_ACCOUNTS_DIR` (or `"default"`) used for Artifacts and `/rc`. |
 | `targetEmail` | `string` | `""` | Optional display email label (for example `you@example.com`). |
 | `proxyPort` | `number` | `43118` | Local loopback port (`1..65535`) for the selective MITM proxy. |
-| `artifactMode` | `string` | `"all-to-one"` | One of `"all-to-one"`, `"all-to-all"`, `"one-to-one"`, or `"off"`. |
-| `pinArtifacts` | `boolean` | `true` | Enable/disable artifact pinning (`false` forces `"off"`). |
+| `artifactMode` | `string` | `"all-to-one"` | One of `"all-to-one"` *(default)*, `"all-to-all"`, `"one-to-one"`, `"read-only"` *(opt-in)*, `"block"` *(opt-in)*, or `"off"`. |
+| `pinArtifacts` | `boolean` | `true` | Enable/disable artifact pinning (`false` sets `"off"`, except explicit `"read-only"` or `"block"`). |
 | `artifactReadFallback` | `boolean` | `true` | Fall back on `403`/`404` artifact reads across session and discovered accounts (`false` narrows `"all-to-one"` to `"one-to-one"`). |
 | `pinRemoteControl` | `boolean` | `true` | Pin Remote Control routes (`/v1/environments/bridge`, `/v1/sessions*`, `/v2/session_ingress*`, `/v1/code/*` excluding `worker_jwt`) to `targetAccount`. |
 
@@ -274,6 +287,8 @@ node ./bin/pin-daemon.mjs serve
 # Live mode switching without restarting active sessions
 node ./bin/pin-daemon.mjs mode all-to-one
 node ./bin/pin-daemon.mjs all-to-all
+node ./bin/pin-daemon.mjs read-only
+node ./bin/pin-daemon.mjs block
 ```
 
 Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machine-readable output.
@@ -288,7 +303,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `--account <name>` | Validated identifier | Pinned account name (`default` or under `CLAUDE_ACCOUNTS_DIR`). |
 | `--email <email>` | String (allows `""`) | Optional display email label. |
 | `--port <port>` | `1..65535` | Local proxy listen port (default `43118`). |
-| `--artifact-mode <mode>` | `all-to-one \| all-to-all \| one-to-one \| off` | Override persisted mode on startup. |
+| `--artifact-mode <mode>` | `all-to-one \| all-to-all \| one-to-one \| read-only \| block \| off` | Override persisted mode on startup (`read-only` and `block` are opt-in). |
 | `--pin-artifacts <0\|1>` | `0` or `1` | Enable or disable artifact pinning. |
 | `--artifact-read-fallback <0\|1>` | `0` or `1` | Enable or disable `403`/`404` read fallback. |
 | `--pin-rc <0\|1>` | `0` or `1` | Enable or disable Remote Control pinning. |
@@ -308,7 +323,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `PERSONAL_PIN_ACCOUNT` | `default` | Default pinned account name. |
 | `PERSONAL_PIN_EMAIL` | `""` | Optional pinned account email label. |
 | `PERSONAL_PIN_PORT` | `43118` | Default local proxy port (`1..65535`). |
-| `PERSONAL_PIN_ARTIFACT_MODE` | `all-to-one` | Default artifact mode. |
+| `PERSONAL_PIN_ARTIFACT_MODE` | `all-to-one` | Default artifact mode (`all-to-one`, `all-to-all`, `one-to-one`, `read-only`, `block`, or `off`). |
 | `PERSONAL_PIN_RC` | `1` | Set `0` to disable Remote Control pinning. |
 | `PERSONAL_PIN_UPSTREAM_DIRECT` | `1` | Set `0` to route through an upstream HTTP proxy when `--upstream-proxy-port` is configured. |
 | `PERSONAL_PIN_UPSTREAM_PROXY_PORT` / `UPSTREAM_PROXY_PORT` | `0` | Optional upstream HTTP proxy port (`0` = disabled). |

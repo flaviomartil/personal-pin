@@ -85,7 +85,7 @@ const INTERCEPT_HOSTS = new Set(["api.anthropic.com", "mcp-proxy.anthropic.com"]
 export const ACCOUNT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
 const HOST_CERT_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 
-export const ARTIFACT_MODES = ["all-to-one", "all-to-all", "one-to-one", "off"];
+export const ARTIFACT_MODES = ["all-to-one", "all-to-all", "one-to-one", "read-only", "block", "off"];
 
 export const ARTIFACT_MODE_META = {
   "all-to-one": {
@@ -99,6 +99,14 @@ export const ARTIFACT_MODE_META = {
   "one-to-one": {
     label: "one-to-one",
     summary: "reads and writes stay strictly on the pinned account (no fallback)",
+  },
+  "read-only": {
+    label: "read-only",
+    summary: "read artifacts only; block artifact writes, shares, and /v1/files uploads locally (HTTP 403)",
+  },
+  block: {
+    label: "block",
+    summary: "block all artifact reads, writes, shares, and /v1/files uploads locally (HTTP 403)",
   },
   off: {
     label: "off",
@@ -121,6 +129,19 @@ const ARTIFACT_MODE_ALIASES = new Map([
   ["uma-para-uma", "one-to-one"],
   ["strict", "one-to-one"],
   ["pinned-only", "one-to-one"],
+  ["read-only", "read-only"],
+  ["readonly", "read-only"],
+  ["ro", "read-only"],
+  ["so-ver", "read-only"],
+  ["somente-leitura", "read-only"],
+  ["no-upload", "read-only"],
+  ["block", "block"],
+  ["blocked", "block"],
+  ["deny", "block"],
+  ["none", "block"],
+  ["bloqueado", "block"],
+  ["bloquear", "block"],
+  ["nenhum", "block"],
   ["off", "off"],
   ["desligado", "off"],
   ["native", "off"],
@@ -225,6 +246,14 @@ export function normalizeArtifactMode(raw) {
   return ARTIFACT_MODE_ALIASES.get(normalizedKey) || null;
 }
 
+function isReadFallbackMode(mode) {
+  return mode === "all-to-one" || mode === "all-to-all" || mode === "read-only";
+}
+
+function isArtifactPinningEnabledForMode(mode) {
+  return mode !== "off" && mode !== "block";
+}
+
 /** Derive the effective canonical artifactMode from config fields. */
 export function resolveEffectiveArtifactMode(cfg) {
   if (cfg?.artifactMode !== undefined && cfg?.artifactMode !== null && cfg?.artifactMode !== "") {
@@ -233,6 +262,10 @@ export function resolveEffectiveArtifactMode(cfg) {
       throw new Error(
         `Invalid artifact mode "${sanitizeText(cfg.artifactMode, 64)}". Valid modes: ${ARTIFACT_MODES.join(", ")}`,
       );
+    }
+    if (norm !== "read-only" && norm !== "block" && cfg?.artifactModeExplicit === false) {
+      if (cfg?.pinArtifacts === false) return "off";
+      if (cfg?.artifactReadFallback === false && norm === "all-to-one") return "one-to-one";
     }
     return norm;
   }
@@ -440,8 +473,8 @@ export function parseArgs(argv, env = process.env) {
     args.artifactModeExplicit = true;
   }
 
-  args.pinArtifacts = args.artifactMode !== "off";
-  args.artifactReadFallback = args.artifactMode === "all-to-one" || args.artifactMode === "all-to-all";
+  args.pinArtifacts = isArtifactPinningEnabledForMode(args.artifactMode);
+  args.artifactReadFallback = isReadFallbackMode(args.artifactMode);
   if ((args.setupMode || args.setupRc || args.setupYes) && args.cmd !== "setup" && args.cmd !== "help") {
     throw new Error('Flags --shell, --system, --print, --rc, and --yes are only valid with "setup".');
   }
@@ -1393,7 +1426,14 @@ export function isRcWorkerPath(rawPath) {
   return /^\/v1\/code\/sessions\/[^/]+\/worker(?:\/|$)/.test(clean);
 }
 
-/** Classify an Anthropic request into inference, artifacts, artifacts_read, rc, rc_worker, or pass. */
+/** Match Anthropic Files API endpoints (/v1/files and /v1/files/*) on canonicalized paths. */
+export function isFilesApiPath(cleanPath) {
+  const path = canonicalizeRequestPath(cleanPath);
+  if (!path) return false;
+  return path === "/v1/files" || path.startsWith("/v1/files/");
+}
+
+/** Classify an Anthropic request into inference, artifacts, artifacts_read, artifacts_blocked, rc, rc_worker, or pass. */
 export function classifyRoute(host, method, rawPath, cfg) {
   const path = canonicalizeRequestPath(rawPath);
   if (!path) return "pass";
@@ -1401,25 +1441,53 @@ export function classifyRoute(host, method, rawPath, cfg) {
   const isReadMethod = upperMethod === "GET" || upperMethod === "HEAD";
   const mode = resolveEffectiveArtifactMode(cfg);
   const artifactsEnabled = mode !== "off";
-  const readFallbackOn = mode === "all-to-one" || mode === "all-to-all";
+  const readFallbackOn = isReadFallbackMode(mode);
 
   if (host === "mcp-proxy.anthropic.com") {
     if (!artifactsEnabled) return "pass";
+    if (mode === "block") return "artifacts_blocked";
+    if (mode === "read-only") {
+      if (isReadMethod) return "artifacts_read";
+      if (upperMethod === "POST") return "artifacts";
+      return "artifacts_blocked";
+    }
     return isReadMethod && readFallbackOn ? "artifacts_read" : "artifacts";
   }
   if (host !== "api.anthropic.com") return "pass";
   if (upperMethod === "POST" && (path === "/v1/messages" || path.startsWith("/v1/messages/"))) {
     return "inference";
   }
+  if (isFilesApiPath(path)) {
+    if (mode === "block") return "artifacts_blocked";
+    if (mode === "read-only") return isReadMethod ? "pass" : "artifacts_blocked";
+    return "pass";
+  }
+  const isMcpRpcPath = isArtifactsMcpRpcPath(host, path);
   const isArtifactReadPath =
     path === "/api/artifacts" ||
     path.startsWith("/api/artifacts/") ||
+    path === "/api/frame" ||
     path.startsWith("/api/frame/") ||
+    path === "/v1/pages" ||
     path.startsWith("/v1/pages/");
   const isArtifactControlPath =
     path === "/v1/code/mcp/ccr-artifacts" ||
+    path.startsWith("/v1/code/mcp/ccr-artifacts/") ||
     path === "/v1/mcp_servers" ||
     path.startsWith("/v1/mcp_servers/");
+  if (mode === "block" && (isMcpRpcPath || isArtifactReadPath || isArtifactControlPath)) {
+    return "artifacts_blocked";
+  }
+  if (mode === "read-only") {
+    if (isMcpRpcPath) {
+      if (isReadMethod) return "artifacts_read";
+      if (upperMethod === "POST") return "artifacts";
+      return "artifacts_blocked";
+    }
+    if (isArtifactReadPath || isArtifactControlPath) {
+      return isReadMethod ? "artifacts_read" : "artifacts_blocked";
+    }
+  }
   if (isArtifactReadPath) {
     if (!artifactsEnabled) return "pass";
     return isReadMethod && readFallbackOn ? "artifacts_read" : "artifacts";
@@ -1454,10 +1522,11 @@ export function isArtifactsMcpRpcPath(host, cleanPath) {
   if (!norm) return false;
   if (host === "mcp-proxy.anthropic.com") return true;
   if (host !== "api.anthropic.com") return false;
+  const trimmed = norm.length > 1 && norm.endsWith("/") ? norm.slice(0, -1) : norm;
   return (
-    norm === "/api/artifacts/mcp" ||
-    norm === "/v1/pages/mcp" ||
-    norm === "/v1/code/mcp/ccr-artifacts"
+    trimmed === "/api/artifacts/mcp" ||
+    trimmed === "/v1/pages/mcp" ||
+    trimmed === "/v1/code/mcp/ccr-artifacts"
   );
 }
 
@@ -1490,6 +1559,39 @@ export function isReadOnlyArtifactRpcBody(bodyBuffer) {
   } catch {
     return false;
   }
+}
+
+const READ_ONLY_SAFE_MCP_METHODS = new Set([
+  "initialize",
+  "notifications/initialized",
+  "notifications/cancelled",
+  "ping",
+  "tools/list",
+  "resources/list",
+  "resources/templates/list",
+  "resources/read",
+  "prompts/list",
+  "prompts/get",
+]);
+
+/** Allow only non-mutating MCP protocol methods or read-only artifact tools/call payloads. */
+export function isAllowedInReadOnlyArtifactRpcBody(bodyBuffer) {
+  if (!bodyBuffer || bodyBuffer.length === 0) return false;
+  let msg;
+  try {
+    const text = Buffer.isBuffer(bodyBuffer) ? bodyBuffer.toString("utf8") : String(bodyBuffer);
+    if (!text.trim()) return false;
+    msg = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (!msg || typeof msg !== "object" || Array.isArray(msg)) return false;
+  if (typeof msg.method !== "string") return false;
+  if (READ_ONLY_SAFE_MCP_METHODS.has(msg.method)) return true;
+  if (msg.method === "tools/call") {
+    return isReadOnlyArtifactRpcBody(bodyBuffer);
+  }
+  return false;
 }
 
 function getHeaderValue(headers, targetLowerName) {
@@ -2274,8 +2376,8 @@ export async function createPinServer(cfg, deps = {}) {
   }
   const initialMode = resolveEffectiveArtifactMode(liveCfg);
   liveCfg.artifactMode = initialMode;
-  liveCfg.pinArtifacts = initialMode !== "off";
-  liveCfg.artifactReadFallback = initialMode === "all-to-one" || initialMode === "all-to-all";
+  liveCfg.pinArtifacts = isArtifactPinningEnabledForMode(initialMode);
+  liveCfg.artifactReadFallback = isReadFallbackMode(initialMode);
 
   const apiLeaf = ensureLeafCertForHost("api.anthropic.com", certDir, caCertPath, caKeyPath);
   const mcpLeaf = ensureLeafCertForHost("mcp-proxy.anthropic.com", certDir, caCertPath, caKeyPath);
@@ -2301,7 +2403,7 @@ export async function createPinServer(cfg, deps = {}) {
     pinRc: liveCfg.pinRc,
     artifactReadFallbackEnabled: liveCfg.artifactReadFallback,
     upstreamDirect: liveCfg.upstreamDirect !== false,
-    counts: { inference: 0, artifacts: 0, artifacts_read: 0, rc: 0, rc_worker: 0, pass: 0 },
+    counts: { inference: 0, artifacts: 0, artifacts_read: 0, artifacts_blocked: 0, rc: 0, rc_worker: 0, pass: 0 },
     artifactReadFallback: {
       attempts: 0,
       hits: 0,
@@ -2325,8 +2427,8 @@ export async function createPinServer(cfg, deps = {}) {
   function syncDerivedCfg() {
     const mode = resolveEffectiveArtifactMode(liveCfg);
     liveCfg.artifactMode = mode;
-    liveCfg.pinArtifacts = mode !== "off";
-    liveCfg.artifactReadFallback = mode === "all-to-one" || mode === "all-to-all";
+    liveCfg.pinArtifacts = isArtifactPinningEnabledForMode(mode);
+    liveCfg.artifactReadFallback = isReadFallbackMode(mode);
     stats.artifactMode = mode;
     stats.account = liveCfg.account;
     stats.email = liveCfg.email;
@@ -2711,12 +2813,11 @@ export async function createPinServer(cfg, deps = {}) {
         const activeAuthStore = getAuthStore(reqAccount);
 
         const rawKind = classifyRoute(host, method, path, liveCfg);
-        const kind =
-          (rawKind === "rc" || rawKind === "artifacts" || rawKind === "artifacts_read") &&
-          isJwtBearer(getHeaderValue(req.headers, "authorization"))
-            ? "rc_worker"
-            : rawKind;
-        stats.counts[kind] = (stats.counts[kind] || 0) + 1;
+        const isJwt = isJwtBearer(getHeaderValue(req.headers, "authorization"));
+        const canReclassifyToWorker =
+          rawKind === "rc" ||
+          (reqMode !== "read-only" && reqMode !== "block" && (rawKind === "artifacts" || rawKind === "artifacts_read"));
+        const kind = canReclassifyToWorker && isJwt ? "rc_worker" : rawKind;
 
         const isPinnedKind = kind === "rc" || kind === "artifacts" || kind === "artifacts_read";
         const shouldPinPrimaryAuth =
@@ -2752,6 +2853,55 @@ export async function createPinServer(cfg, deps = {}) {
           }
         });
 
+        const sendBlocked403 = (message, closeConn = false) => {
+          stats.counts.artifacts_blocked = (stats.counts.artifacts_blocked || 0) + 1;
+          logFn(sanitizeText(`artifact_blocked mode=${reqMode} path=${method} ${host}${cleanPath}`, 400));
+          finished = true;
+          if (isResponseClosed() || res.headersSent) return;
+          const headers = { "Content-Type": "application/json" };
+          if (closeConn) headers.Connection = "close";
+          res.writeHead(403, headers);
+          res.end(
+            JSON.stringify({
+              error: "personal_pin_blocked_by_mode",
+              mode: reqMode,
+              message,
+            }),
+          );
+        };
+
+        if (kind === "artifacts_blocked") {
+          sendBlocked403("Blocked locally by personal-pin mode.", true);
+          return;
+        }
+
+        const readFallbackEnabled = isReadFallbackMode(reqMode);
+        const isArtifactReadRoute = kind === "artifacts_read";
+        const isArtifactRpcPostRoute =
+          kind === "artifacts" && method === "POST" && isArtifactsMcpRpcPath(host, cleanPath);
+        const couldUseReadFallback = readFallbackEnabled && (isArtifactReadRoute || isArtifactRpcPostRoute);
+
+        const contentLenRaw = getHeaderValue(req.headers, "content-length").trim();
+        const contentLen = contentLenRaw ? Number(contentLenRaw) : 0;
+
+        let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
+        let bodyPreBuffered = false;
+        if (reqMode === "read-only" && isArtifactRpcPostRoute) {
+          if (contentLenRaw !== "" && (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_RETRY_BODY_BYTES)) {
+            sendBlocked403("Write/upload blocked locally by personal-pin read-only mode.", true);
+            return;
+          }
+          bodyPlan = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
+          if (!bodyPlan.ok || isResponseClosed()) return;
+          if (!bodyPlan.buffered || !isAllowedInReadOnlyArtifactRpcBody(bodyPlan.body)) {
+            sendBlocked403("Write/upload blocked locally by personal-pin read-only mode.", !bodyPlan.buffered);
+            return;
+          }
+          bodyPreBuffered = true;
+        }
+
+        stats.counts[kind] = (stats.counts[kind] || 0) + 1;
+
         let pinnedAuth = null;
         if (shouldPinPrimaryAuth) {
           pinnedAuth = await activeAuthStore.getPinnedAuth(reqAccount);
@@ -2762,26 +2912,21 @@ export async function createPinServer(cfg, deps = {}) {
           }
         }
 
-        const readFallbackEnabled = reqMode === "all-to-one" || reqMode === "all-to-all";
-        const isArtifactReadRoute = kind === "artifacts_read";
-        const isArtifactRpcPostRoute =
-          kind === "artifacts" && method === "POST" && isArtifactsMcpRpcPath(host, cleanPath);
-        const couldUseReadFallback = readFallbackEnabled && (isArtifactReadRoute || isArtifactRpcPostRoute);
-
-        const contentLen = Number(getHeaderValue(req.headers, "content-length") || 0);
         const wantBufferForRetry =
           isPinnedKind &&
           (Boolean(pinnedAuth?.accessToken) || couldUseReadFallback) &&
           !sse &&
           !(Number.isFinite(contentLen) && contentLen > MAX_RETRY_BODY_BYTES);
 
-        let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
-        if (wantBufferForRetry) {
+        if (!bodyPreBuffered && wantBufferForRetry) {
           bodyPlan = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
           if (!bodyPlan.ok || isResponseClosed()) return;
         }
 
-        const canRetry = wantBufferForRetry && bodyPlan.buffered;
+        const canRetry =
+          bodyPlan.buffered &&
+          isPinnedKind &&
+          (Boolean(pinnedAuth?.accessToken) || couldUseReadFallback);
         const readFallbackEligible =
           canRetry &&
           readFallbackEnabled &&
@@ -3256,11 +3401,14 @@ export async function createPinServer(cfg, deps = {}) {
     const abortUpgrade = (statusLine, body = "") => {
       if (!clientTlsSock.destroyed) {
         try {
-          clientTlsSock.write(
+          clientTlsSock.end(
             `${statusLine}\r\nConnection: close\r\n${body ? `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` : ""}\r\n${body}`,
           );
         } catch {}
-        clientTlsSock.destroy();
+        const timer = setTimeout(() => {
+          if (!clientTlsSock.destroyed) clientTlsSock.destroy();
+        }, 200);
+        timer.unref();
       }
     };
 
@@ -3290,11 +3438,34 @@ export async function createPinServer(cfg, deps = {}) {
       const reqMode = liveCfg.artifactMode;
       const reqAccount = liveCfg.account;
       const rawKind = classifyRoute(host, method, path, liveCfg);
-      const kind =
-        (rawKind === "rc" || rawKind === "artifacts" || rawKind === "artifacts_read") &&
-        isJwtBearer(getHeaderValue(req.headers, "authorization"))
-          ? "rc_worker"
-          : rawKind;
+      const isBlockedReadOnlyWs =
+        reqMode === "read-only" &&
+        (host === "mcp-proxy.anthropic.com" ||
+          rawKind === "artifacts" ||
+          rawKind === "artifacts_read" ||
+          (host === "api.anthropic.com" && isFilesApiPath(cleanPath)));
+      if (rawKind === "artifacts_blocked" || isBlockedReadOnlyWs) {
+        stats.counts.artifacts_blocked = (stats.counts.artifacts_blocked || 0) + 1;
+        logFn(sanitizeText(`artifact_ws_blocked mode=${reqMode} path=${method} ${host}${cleanPath}`, 400));
+        abortUpgrade(
+          "HTTP/1.1 403 Forbidden",
+          JSON.stringify({
+            error: "personal_pin_blocked_by_mode",
+            mode: reqMode,
+            message:
+              reqMode === "read-only"
+                ? "WebSocket upgrade blocked locally by personal-pin read-only mode."
+                : "Blocked locally by personal-pin mode.",
+          }),
+        );
+        return;
+      }
+
+      const isJwt = isJwtBearer(getHeaderValue(req.headers, "authorization"));
+      const canReclassifyToWorker =
+        rawKind === "rc" ||
+        (reqMode !== "read-only" && reqMode !== "block" && (rawKind === "artifacts" || rawKind === "artifacts_read"));
+      const kind = canReclassifyToWorker && isJwt ? "rc_worker" : rawKind;
       stats.counts[kind] = (stats.counts[kind] || 0) + 1;
 
       let outHeaders = { ...req.headers };
@@ -3671,8 +3842,8 @@ function mergeSavedConfig(cfg, configFile = CONFIG_FILE) {
     merged.email = saved.email;
   }
   merged.artifactMode = resolveEffectiveArtifactMode(merged);
-  merged.pinArtifacts = merged.artifactMode !== "off";
-  merged.artifactReadFallback = merged.artifactMode === "all-to-one" || merged.artifactMode === "all-to-all";
+  merged.pinArtifacts = isArtifactPinningEnabledForMode(merged.artifactMode);
+  merged.artifactReadFallback = isReadFallbackMode(merged.artifactMode);
   return merged;
 }
 
@@ -4080,7 +4251,7 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
       "--upstream-proxy-port",
       String(effectiveCfg.upstreamProxyPort ?? 0),
     ];
-    if (effectiveCfg.artifactModeExplicit) {
+    if (effectiveCfg.artifactModeExplicit || effectiveCfg.artifactMode !== "all-to-one") {
       spawnArgs.push("--artifact-mode", effectiveCfg.artifactMode);
     }
 
@@ -4150,7 +4321,7 @@ export function formatStatus(health, cfg) {
     `  Pinned account (Artifacts + /rc): ${safeAccount}${emailLabel}`,
     `  Credentials: ${health.credsExists ? "OK" : "MISSING"} (disk: ${health.tokenExpiresAt || "n/a"} | cache: ${health.cachedTokenExpiresAt || "n/a"} | orgPin: ${health.organizationPinned ? "ON" : "OFF"})`,
     `  Artifact mode: ${mode} | Pin Artifacts/Docs: ${health.pinArtifacts ? "ON" : "OFF"} | Read Fallback: ${readFallbackEnabled ? "ON" : "OFF"} | Pin Remote Control (/rc): ${health.pinRc ? "ON" : "OFF"}`,
-    `  Counters: inference=${health.counts?.inference ?? 0} | artifacts=${health.counts?.artifacts ?? 0} | artifacts_read=${health.counts?.artifacts_read ?? 0} | rc=${health.counts?.rc ?? 0} | rc_worker=${health.counts?.rc_worker ?? 0} | pass=${health.counts?.pass ?? 0}`,
+    `  Counters: inference=${health.counts?.inference ?? 0} | artifacts=${health.counts?.artifacts ?? 0} | artifacts_read=${health.counts?.artifacts_read ?? 0} | artifacts_blocked=${health.counts?.artifacts_blocked ?? 0} | rc=${health.counts?.rc ?? 0} | rc_worker=${health.counts?.rc_worker ?? 0} | pass=${health.counts?.pass ?? 0}`,
   ];
   if (rf) {
     const lastSuffix = rf.lastAccount
@@ -4202,8 +4373,10 @@ function formatModeUsage(currentMode, email, account) {
     `  1. all-to-one: ${ARTIFACT_MODE_META["all-to-one"].summary} [default]`,
     `  2. all-to-all: ${ARTIFACT_MODE_META["all-to-all"].summary}`,
     `  3. one-to-one: ${ARTIFACT_MODE_META["one-to-one"].summary}`,
-    `  4. off: ${ARTIFACT_MODE_META.off.summary}`,
-    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | off | mode <mode> | status | setup | ensure | restart | json | trust-ca | --help]",
+    `  4. read-only: ${ARTIFACT_MODE_META["read-only"].summary}`,
+    `  5. block: ${ARTIFACT_MODE_META.block.summary}`,
+    `  6. off: ${ARTIFACT_MODE_META.off.summary}`,
+    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | read-only | block | off | mode <mode> | status | setup | ensure | restart | json | trust-ca | --help]",
   ].join("\n");
 }
 
@@ -4214,7 +4387,7 @@ function formatHelp() {
     "Commands:",
     "  personal-pin                     Open interactive artifact mode selector (TTY) or print mode usage",
     "  personal-pin setup [options]     Check prerequisites and configure CA trust (--shell, --system, --print)",
-    "  personal-pin mode <mode>         Switch artifact routing mode (all-to-one, all-to-all, one-to-one, off)",
+    "  personal-pin mode <mode>         Switch artifact routing mode (all-to-one, all-to-all, one-to-one, read-only, block, off)",
     "  personal-pin <mode>              Shorthand to switch artifact routing mode",
     "  personal-pin ensure [--json]     Start the proxy daemon if offline, or sync config updates if running",
     "  personal-pin restart [--json]    Gracefully restart the verified local proxy daemon",
@@ -4233,7 +4406,7 @@ function formatHelp() {
     "  --account <name>                Pinned account name (default: 'default'; regex: ^[a-z0-9][a-z0-9._-]{0,63}$)",
     "  --email <email>                 Optional display email label for status output (default: '')",
     "  --port <1..65535>               Local proxy listen port (default: 43118)",
-    "  --artifact-mode <mode>          all-to-one | all-to-all | one-to-one | off",
+    "  --artifact-mode <mode>          all-to-one | all-to-all | one-to-one | read-only | block | off",
     "  --pin-artifacts <0|1>           Enable/disable artifact pinning (legacy alias for mode)",
     "  --artifact-read-fallback <0|1>  Enable/disable cross-account fallback on artifact reads",
     "  --pin-rc <0|1>                  Pin Remote Control (/rc) control-plane routes (default: 1)",
@@ -5201,8 +5374,16 @@ async function interactiveModeSelector(cfg, configFile = CONFIG_FILE, tokenFile 
       label: `3. one-to-one: ${ARTIFACT_MODE_META["one-to-one"].summary}`,
     },
     {
+      mode: "read-only",
+      label: `4. read-only: ${ARTIFACT_MODE_META["read-only"].summary}`,
+    },
+    {
+      mode: "block",
+      label: `5. block: ${ARTIFACT_MODE_META.block.summary}`,
+    },
+    {
       mode: "off",
-      label: `4. off: ${ARTIFACT_MODE_META.off.summary}`,
+      label: `6. off: ${ARTIFACT_MODE_META.off.summary}`,
     },
   ];
 
@@ -5221,7 +5402,7 @@ async function interactiveModeSelector(cfg, configFile = CONFIG_FILE, tokenFile 
         styled: `${prefix} ${marker} ${choice.label}${activeTag}${suffix}`,
       };
     });
-    const footer = "  [Arrows / j / k] move | [1-4 / Enter] apply | [q] cancel";
+    const footer = `  [Arrows / j / k] move | [1-${choices.length} / Enter] apply | [q] cancel`;
     return [
       { plain: header, styled: header },
       ...items,
@@ -5232,7 +5413,7 @@ async function interactiveModeSelector(cfg, configFile = CONFIG_FILE, tokenFile 
   const render = (redraw) => {
     const cols = Math.max(20, process.stdout.columns || 80);
     if (redraw && lastRenderedRows > 0) {
-      process.stdout.write(`\x1b[${lastRenderedRows}A`);
+      process.stdout.write(`\x1b[${lastRenderedRows}A\x1b[J`);
     }
     const lines = buildLines();
     let rowCount = 0;
@@ -5275,11 +5456,14 @@ async function interactiveModeSelector(cfg, configFile = CONFIG_FILE, tokenFile 
         finish(choices[selected].mode);
         return;
       }
-      if (s === "1" || s === "2" || s === "3" || s === "4") {
-        selected = Number(s) - 1;
-        render(true);
-        finish(choices[selected].mode);
-        return;
+      if (/^[1-9]$/.test(s)) {
+        const idx = Number(s) - 1;
+        if (idx >= 0 && idx < choices.length) {
+          selected = idx;
+          render(true);
+          finish(choices[selected].mode);
+          return;
+        }
       }
       if (s === "\x1b[A" || s === "\x1bOA" || s === "k" || s === "K") {
         selected = (selected + choices.length - 1) % choices.length;

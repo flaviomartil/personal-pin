@@ -24,6 +24,7 @@ import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
   appendLog,
+  ARTIFACT_MODES,
   canonicalizeRequestPath,
   classifyRoute,
   claudeJsonPathForAccount,
@@ -36,10 +37,12 @@ import {
   ensureRunning,
   formatSetupPrintOutput,
   formatStatus,
+  isAllowedInReadOnlyArtifactRpcBody,
   isArtifactsMcpRpcPath,
   isBlockedConnectTarget,
   isCaTrustedInEnv,
   isCaTrustedInOs,
+  isFilesApiPath,
   isJwtBearer,
   isRcWorkerPath,
   isReadOnlyArtifactRpcBody,
@@ -50,6 +53,7 @@ import {
   parseHostPort,
   postConfigUpdate,
   probeDaemonHealth,
+  resolveEffectiveArtifactMode,
   resolveSetupCliCommand,
   resolveShellRcPath,
   resolveStateDir,
@@ -4184,4 +4188,801 @@ test("mergeCallerCaTrust and CLI health commands (ensure, restart, status, json)
   assert.notEqual(restartJson.pid, startHealth.pid);
   assert.equal(restartJson.caTrustedInEnv, true);
   assert.equal(restartJson.caTrusted, true);
+});
+
+test("read-only and block modes: aliases, parseArgs, resolveEffectiveArtifactMode, isFilesApiPath, isAllowedInReadOnlyArtifactRpcBody, and classifyRoute", () => {
+  assert.deepEqual(ARTIFACT_MODES, ["all-to-one", "all-to-all", "one-to-one", "read-only", "block", "off"]);
+
+  for (const alias of ["read-only", "readonly", "ro", "so-ver", "somente-leitura", "no-upload", "READ_ONLY", "somente leitura"]) {
+    assert.equal(normalizeArtifactMode(alias), "read-only");
+  }
+  for (const alias of ["block", "blocked", "deny", "none", "bloqueado", "bloquear", "nenhum", "BLOCKED"]) {
+    assert.equal(normalizeArtifactMode(alias), "block");
+  }
+
+  const roParsed = parseArgs(["node", "pin-daemon.mjs", "serve", "--artifact-mode", "ro"], {});
+  assert.equal(roParsed.artifactMode, "read-only");
+  assert.equal(roParsed.artifactModeExplicit, true);
+  assert.equal(roParsed.pinArtifacts, true);
+  assert.equal(roParsed.artifactReadFallback, true);
+  assert.equal(resolveEffectiveArtifactMode(roParsed), "read-only");
+
+  const blockParsed = parseArgs(["node", "pin-daemon.mjs", "serve", "--artifact-mode", "block"], {});
+  assert.equal(blockParsed.artifactMode, "block");
+  assert.equal(blockParsed.artifactModeExplicit, true);
+  assert.equal(blockParsed.pinArtifacts, false);
+  assert.equal(blockParsed.artifactReadFallback, false);
+  assert.equal(resolveEffectiveArtifactMode(blockParsed), "block");
+
+  // pinArtifacts: false MUST NEVER downgrade explicit read-only or block to off
+  const roWithPinFalse = parseArgs(
+    ["node", "pin-daemon.mjs", "serve", "--pin-artifacts", "0", "--artifact-mode", "read-only"],
+    {},
+  );
+  assert.equal(roWithPinFalse.artifactMode, "read-only");
+  assert.equal(roWithPinFalse.pinArtifacts, true);
+  assert.equal(roWithPinFalse.artifactReadFallback, true);
+  assert.equal(resolveEffectiveArtifactMode(roWithPinFalse), "read-only");
+
+  const blockWithPinFalse = parseArgs(
+    ["node", "pin-daemon.mjs", "serve", "--pin-artifacts", "0", "--artifact-mode", "block"],
+    {},
+  );
+  assert.equal(blockWithPinFalse.artifactMode, "block");
+  assert.equal(blockWithPinFalse.pinArtifacts, false);
+  assert.equal(blockWithPinFalse.artifactReadFallback, false);
+  assert.equal(resolveEffectiveArtifactMode(blockWithPinFalse), "block");
+
+  assert.equal(resolveEffectiveArtifactMode({ artifactMode: "read-only", pinArtifacts: false }), "read-only");
+  assert.equal(resolveEffectiveArtifactMode({ artifactMode: "block", pinArtifacts: false }), "block");
+  assert.equal(
+    resolveEffectiveArtifactMode({ artifactMode: "read-only", artifactModeExplicit: false, pinArtifacts: false }),
+    "read-only",
+  );
+  assert.equal(
+    resolveEffectiveArtifactMode({ artifactMode: "block", artifactModeExplicit: false, pinArtifacts: false }),
+    "block",
+  );
+  assert.equal(
+    resolveEffectiveArtifactMode({ artifactMode: "all-to-one", artifactModeExplicit: false, pinArtifacts: false }),
+    "off",
+  );
+
+  const shorthandRo = parseArgs(["node", "pin-daemon.mjs", "somente-leitura"], {});
+  assert.equal(shorthandRo.cmd, "set-mode");
+  assert.equal(shorthandRo.modeArg, "somente-leitura");
+  const shorthandBlock = parseArgs(["node", "pin-daemon.mjs", "bloqueado"], {});
+  assert.equal(shorthandBlock.cmd, "set-mode");
+  assert.equal(shorthandBlock.modeArg, "bloqueado");
+
+  // isFilesApiPath canonical matching
+  for (const p of ["/v1/files", "/v1/files/", "/v1/files/file_123", "/v1/files/file_123/content", "/v1/%66iles", "/v1/files?limit=5"]) {
+    assert.equal(isFilesApiPath(p), true, `expected isFilesApiPath(${p}) === true`);
+  }
+  for (const p of ["/v1/files2", "/v1/messages", "/v1/files/../messages", "/v1/files/../../etc/passwd", "/"]) {
+    assert.equal(isFilesApiPath(p), false, `expected isFilesApiPath(${p}) === false`);
+  }
+
+  // isAllowedInReadOnlyArtifactRpcBody allowlist & fail-closed checks
+  for (const method of [
+    "initialize",
+    "notifications/initialized",
+    "notifications/cancelled",
+    "ping",
+    "tools/list",
+    "resources/list",
+    "resources/templates/list",
+    "resources/read",
+    "prompts/list",
+    "prompts/get",
+  ]) {
+    assert.equal(
+      isAllowedInReadOnlyArtifactRpcBody(Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method }))),
+      true,
+      `expected method ${method} to be allowed in read-only`,
+    );
+  }
+  for (const callParams of [
+    { name: "read_artifact", arguments: { id: "a1" } },
+    { name: "list_artifacts" },
+    { name: "getArtifact", arguments: {} },
+    { name: "fetch_artifact" },
+    { name: "view_artifact" },
+    { name: "artifacts", arguments: { action: "read" } },
+  ]) {
+    assert.equal(
+      isAllowedInReadOnlyArtifactRpcBody(
+        Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 2, method: "tools/call", params: callParams })),
+      ),
+      true,
+    );
+  }
+  for (const blockedBody of [
+    Buffer.alloc(0),
+    Buffer.from("   "),
+    Buffer.from("{invalid-json"),
+    Buffer.from("123"),
+    Buffer.from('"tools/list"'),
+    Buffer.from(JSON.stringify([{ jsonrpc: "2.0", id: 1, method: "tools/list" }])),
+    Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "resources/subscribe" })),
+    Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "logging/setLevel" })),
+    Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "create_artifact" } })),
+    Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "artifacts", arguments: { action: "publish" } } }),
+    ),
+    Buffer.from(
+      JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "read_artifact_delete" } }),
+    ),
+    Buffer.from(JSON.stringify({ jsonrpc: "2.0", id: 1 })),
+  ]) {
+    assert.equal(isAllowedInReadOnlyArtifactRpcBody(blockedBody), false);
+  }
+
+  assert.equal(isArtifactsMcpRpcPath("api.anthropic.com", "/api/artifacts/mcp/"), true);
+  assert.equal(isArtifactsMcpRpcPath("api.anthropic.com", "/v1/pages/mcp/"), true);
+  assert.equal(isArtifactsMcpRpcPath("api.anthropic.com", "/v1/code/mcp/ccr-artifacts/"), true);
+  assert.equal(isArtifactsMcpRpcPath("api.anthropic.com", "/v1/code/mcp/ccr-artifacts/sse"), false);
+
+  // classifyRoute for read-only
+  const roCfg = { artifactMode: "read-only", pinRc: true };
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/messages", roCfg), "inference");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/environments/bridge", roCfg), "rc");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/code/sessions/s1/worker/events", roCfg), "rc_worker");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/v1/files", roCfg), "pass");
+  assert.equal(classifyRoute("api.anthropic.com", "HEAD", "/v1/files/f1", roCfg), "pass");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/files", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "PUT", "/v1/files/f1", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "PATCH", "/v1/files/f1", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "DELETE", "/v1/files/f1", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/api/artifacts/a1", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/api/frame", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "HEAD", "/api/frame/f1", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/v1/pages", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/v1/pages/p1", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/api/artifacts", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/api/frame", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/api/frame/deploy/direct", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/pages", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "PUT", "/v1/pages/p1", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "DELETE", "/api/artifacts/a1", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/api/artifacts/mcp", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/api/artifacts/mcp", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/api/artifacts/mcp/", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "DELETE", "/api/artifacts/mcp", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/pages/mcp", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/pages/mcp/", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts/", roCfg), "artifacts");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/v1/code/mcp/ccr-artifacts/sse", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts/sse", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "PUT", "/v1/code/mcp/ccr-artifacts", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("api.anthropic.com", "GET", "/v1/mcp_servers", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/mcp_servers", roCfg), "artifacts_blocked");
+  assert.equal(classifyRoute("mcp-proxy.anthropic.com", "GET", "/mcp", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("mcp-proxy.anthropic.com", "HEAD", "/mcp", roCfg), "artifacts_read");
+  assert.equal(classifyRoute("mcp-proxy.anthropic.com", "POST", "/mcp", roCfg), "artifacts");
+  assert.equal(classifyRoute("mcp-proxy.anthropic.com", "DELETE", "/mcp", roCfg), "artifacts_blocked");
+
+  // classifyRoute for block
+  const blockCfg = { artifactMode: "block", pinRc: true };
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/messages", blockCfg), "inference");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/environments/bridge", blockCfg), "rc");
+  assert.equal(classifyRoute("api.anthropic.com", "POST", "/v1/code/sessions/s1/worker/events", blockCfg), "rc_worker");
+  for (const [h, m, p] of [
+    ["api.anthropic.com", "GET", "/v1/files"],
+    ["api.anthropic.com", "HEAD", "/v1/files/f1"],
+    ["api.anthropic.com", "POST", "/v1/files"],
+    ["api.anthropic.com", "DELETE", "/v1/files/f1"],
+    ["api.anthropic.com", "GET", "/api/artifacts/a1"],
+    ["api.anthropic.com", "POST", "/api/artifacts"],
+    ["api.anthropic.com", "GET", "/api/frame"],
+    ["api.anthropic.com", "POST", "/api/frame"],
+    ["api.anthropic.com", "POST", "/api/frame/deploy/direct"],
+    ["api.anthropic.com", "GET", "/v1/pages"],
+    ["api.anthropic.com", "POST", "/v1/pages"],
+    ["api.anthropic.com", "GET", "/v1/pages/p1"],
+    ["api.anthropic.com", "POST", "/api/artifacts/mcp"],
+    ["api.anthropic.com", "POST", "/api/artifacts/mcp/"],
+    ["api.anthropic.com", "POST", "/v1/pages/mcp"],
+    ["api.anthropic.com", "POST", "/v1/pages/mcp/"],
+    ["api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts"],
+    ["api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts/"],
+    ["api.anthropic.com", "GET", "/v1/code/mcp/ccr-artifacts/sse"],
+    ["api.anthropic.com", "POST", "/v1/code/mcp/ccr-artifacts/sse"],
+    ["api.anthropic.com", "GET", "/v1/mcp_servers"],
+    ["api.anthropic.com", "POST", "/v1/mcp_servers"],
+    ["mcp-proxy.anthropic.com", "GET", "/mcp"],
+    ["mcp-proxy.anthropic.com", "POST", "/mcp"],
+    ["mcp-proxy.anthropic.com", "DELETE", "/mcp"],
+  ]) {
+    assert.equal(classifyRoute(h, m, p, blockCfg), "artifacts_blocked", `expected ${m} ${h}${p} blocked`);
+  }
+});
+
+test("live createPinServer enforcement in read-only, block, and hot-reload (0 upstream hits on blocked routes)", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-enforce-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const configFile = join(tmpDir, "config.json");
+  const defaultCreds = join(tmpDir, "default.credentials.json");
+  const accountsBase = join(tmpDir, "accounts");
+  const workDir = join(accountsBase, "work");
+  mkdirSync(workDir, { recursive: true });
+
+  const futureExp = Date.now() + 8 * 3600 * 1000;
+  writeCredsAtomic(defaultCreds, {
+    accessToken: "pin-tk1",
+    expiresAt: futureExp,
+    organizationUuid: "org-pin-default",
+  });
+  writeCredsAtomic(join(workDir, ".credentials.json"), {
+    accessToken: "wrk-tk1",
+    expiresAt: futureExp,
+    organizationUuid: "org-work",
+  });
+
+  const capturedRequests = [];
+  const upstreamUpgradeSockets = new Set();
+  const upstreamServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      const entry = {
+        host: req.headers.host,
+        method: req.method,
+        url: req.url,
+        authorization: req.headers.authorization,
+        body,
+      };
+      capturedRequests.push(entry);
+
+      if (req.url === "/api/artifacts/in-work" && req.method === "GET") {
+        if (entry.authorization === "Bearer wrk-tk1") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: true, owner: "work" }));
+          return;
+        }
+        res.writeHead(404, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "not_found" }));
+        return;
+      }
+
+      if (req.url === "/api/artifacts/mcp" && req.method === "POST") {
+        let parsed = null;
+        try {
+          parsed = JSON.parse(body);
+        } catch {}
+        if (parsed?.method === "tools/call" && parsed?.params?.name === "read_artifact") {
+          if (entry.authorization === "Bearer wrk-tk1") {
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ jsonrpc: "2.0", id: parsed.id, result: { owner: "work" } }));
+            return;
+          }
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "forbidden" }));
+          return;
+        }
+      }
+
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, authSeen: entry.authorization, url: req.url }));
+    });
+  });
+
+  upstreamServer.on("upgrade", (req, socket) => {
+    capturedRequests.push({ upgrade: true, host: req.headers.host, url: req.url, authorization: req.headers.authorization });
+    upstreamUpgradeSockets.add(socket);
+    socket.once("close", () => upstreamUpgradeSockets.delete(socket));
+    socket.write("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n");
+    socket.on("data", (chunk) => {
+      if (!socket.destroyed) socket.write(chunk);
+    });
+  });
+
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+  t.after(() => {
+    for (const sock of upstreamUpgradeSockets) {
+      if (!sock.destroyed) sock.destroy();
+    }
+    upstreamServer.closeAllConnections?.();
+    return new Promise((resolve) => upstreamServer.close(resolve));
+  });
+
+  const server = await createPinServer(
+    {
+      account: "default",
+      email: "you@example.com",
+      port: 0,
+      artifactMode: "read-only",
+      artifactModeExplicit: true,
+      pinArtifacts: false, // must NOT downgrade read-only to off
+      pinRc: true,
+      upstreamDirect: true,
+    },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      defaultCredsPath: defaultCreds,
+      accountsBaseDir: accountsBase,
+      configFile,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "mcp-proxy.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  assert.equal(server.healthSnapshot().artifactMode, "read-only");
+  assert.equal(server.healthSnapshot().pinArtifacts, true);
+  assert.equal(server.healthSnapshot().artifactReadFallbackEnabled, true);
+
+  // 1. read-only allowed operations: GET artifact (with fallback), MCP tools/list, MCP read_artifact, GET /v1/files, inference, /rc
+  let resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "GET",
+    path: "/api/artifacts/in-work",
+    headers: { Authorization: "Bearer sess-tok" },
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).owner, "work");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    host: "mcp-proxy.anthropic.com",
+    method: "POST",
+    path: "/mcp",
+    headers: {
+      Authorization: "Bearer sess-tok",
+      "Content-Type": "application/json",
+      Accept: "text/event-stream",
+    },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/list" }),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer pin-tk1");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/api/artifacts/mcp",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: 2,
+      method: "tools/call",
+      params: { name: "read_artifact", arguments: { id: "a1" } },
+    }),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).result.owner, "work");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "GET",
+    path: "/v1/files/f1",
+    headers: { Authorization: "Bearer sess-tok" },
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer sess-tok");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-opus-4-6", messages: [{ role: "user", content: "local file text" }] }),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer sess-tok");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/environments/bridge",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer pin-tk1");
+
+  // 2. read-only blocked operations MUST return 403 locally with ZERO upstream requests
+  const hitsBeforeRoBlocks = capturedRequests.length;
+  const jwtHeader = "Bearer aaa.bbb.ccc";
+  const roBlockedCases = [
+    { host: "api.anthropic.com", method: "POST", path: "/api/artifacts", headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" }, body: "{}" },
+    { host: "api.anthropic.com", method: "POST", path: "/v1/files", headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" }, body: "{}" },
+    { host: "api.anthropic.com", method: "POST", path: "/v1/%66iles", headers: { Authorization: "Bearer sess-tok" }, body: "data" },
+    { host: "api.anthropic.com", method: "DELETE", path: "/v1/files/f1", headers: { Authorization: "Bearer sess-tok" } },
+    {
+      host: "mcp-proxy.anthropic.com",
+      method: "POST",
+      path: "/mcp",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 3, method: "tools/call", params: { name: "create_artifact" } }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/api/artifacts/mcp",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 30, method: "tools/call", params: { name: "artifacts", arguments: { action: "publish" } } }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/api/artifacts/mcp",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json", Accept: "text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 4, method: "tools/call", params: { name: "create_artifact" } }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/code/mcp/ccr-artifacts",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify([{ jsonrpc: "2.0", id: 5, method: "tools/list" }]),
+    },
+    {
+      host: "mcp-proxy.anthropic.com",
+      method: "POST",
+      path: "/mcp",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: "{bad-json",
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/mcp_servers",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: "{}",
+    },
+    // JWT Bearer attempts must NOT bypass read-only enforcement
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/api/artifacts",
+      headers: { Authorization: jwtHeader, "Content-Type": "application/json" },
+      body: "{}",
+    },
+    {
+      host: "mcp-proxy.anthropic.com",
+      method: "POST",
+      path: "/mcp",
+      headers: { Authorization: jwtHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 6, method: "tools/call", params: { name: "create_artifact" } }),
+    },
+    // Trailing-slash / subpath / exact-path edge cases must NOT fall through to RC or pass
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/code/mcp/ccr-artifacts/",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 61, method: "tools/call", params: { name: "create_artifact" } }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/code/mcp/ccr-artifacts/sse",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 62, method: "tools/list" }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/api/frame",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: "{}",
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/v1/pages",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: "{}",
+    },
+  ];
+
+  for (const tc of roBlockedCases) {
+    const r = await proxyHttpsRequest(server.port, pki.caPem, tc);
+    assert.equal(r.statusCode, 403, `expected 403 for ${tc.method} ${tc.host}${tc.path}, got ${r.statusCode}`);
+    const parsed = JSON.parse(r.body);
+    assert.equal(parsed.error, "personal_pin_blocked_by_mode");
+    assert.equal(parsed.mode, "read-only");
+  }
+
+  // >2MB MCP POST (both explicit Content-Length > 2MB and chunked > 2MB) fails closed with 403 and 0 upstream requests
+  const oversizeBuf = Buffer.alloc(2 * 1024 * 1024 + 512, 0x20);
+  const oversizeClResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    host: "mcp-proxy.anthropic.com",
+    method: "POST",
+    path: "/mcp",
+    headers: {
+      Authorization: "Bearer sess-tok",
+      "Content-Type": "application/json",
+      "Content-Length": String(oversizeBuf.length),
+    },
+    body: oversizeBuf,
+  });
+  assert.equal(oversizeClResp.statusCode, 403);
+  assert.equal(JSON.parse(oversizeClResp.body).error, "personal_pin_blocked_by_mode");
+
+  const oversizeChunkedResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    host: "mcp-proxy.anthropic.com",
+    method: "POST",
+    path: "/mcp",
+    headers: {
+      Authorization: "Bearer sess-tok",
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+    },
+    body: oversizeBuf,
+  });
+  assert.equal(oversizeChunkedResp.statusCode, 403);
+  assert.equal(JSON.parse(oversizeChunkedResp.body).error, "personal_pin_blocked_by_mode");
+
+  // WebSocket upgrades on mcp-proxy / artifacts / files rejected 403 in read-only (even with JWT)
+  for (const [wsHost, wsPath] of [
+    ["mcp-proxy.anthropic.com", "/mcp"],
+    ["api.anthropic.com", "/api/artifacts/ws"],
+    ["api.anthropic.com", "/v1/files/ws"],
+  ]) {
+    const wsSock = await openProxyTlsTunnel(server.port, wsHost, pki.caPem);
+    const wsHead = await new Promise((resolve, reject) => {
+      let data = "";
+      wsSock.once("error", reject);
+      wsSock.on("data", (c) => {
+        data += c.toString("utf8");
+        if (data.includes("\r\n\r\n")) resolve(data);
+      });
+      wsSock.write(
+        `GET ${wsPath} HTTP/1.1\r\nHost: ${wsHost}\r\nAuthorization: ${jwtHeader}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n`,
+      );
+    });
+    wsSock.destroy();
+    assert.match(wsHead, /^HTTP\/1\.1 403 Forbidden/);
+  }
+
+  assert.equal(capturedRequests.length, hitsBeforeRoBlocks);
+  const expectedRoBlocks = roBlockedCases.length + 2 + 3;
+  assert.equal(server.healthSnapshot().counts.artifacts_blocked, expectedRoBlocks);
+  assert.match(formatStatus(server.healthSnapshot(), { port: server.port }), new RegExp(`artifacts_blocked=${expectedRoBlocks}`));
+
+  // 3. Hot-reload live to block -> ALL artifact & /v1/files reads/writes/MCP/WS return 403 with 0 upstream hits, while /v1/messages & /rc still work!
+  const toBlock = await localHttpJson(
+    server.port,
+    "POST",
+    "/__personal_pin_config",
+    { artifactMode: "block" },
+    {},
+    server.controlToken,
+  );
+  assert.equal(toBlock.statusCode, 200);
+  assert.equal(toBlock.json.artifactMode, "block");
+  assert.equal(toBlock.json.pinArtifacts, false);
+  assert.equal(toBlock.json.artifactReadFallbackEnabled, false);
+  assert.equal(loadPersistedConfig(configFile).artifactMode, "block");
+
+  const hitsBeforeBlock = capturedRequests.length;
+  const blockCases = [
+    { host: "api.anthropic.com", method: "GET", path: "/api/artifacts/in-work", headers: { Authorization: "Bearer sess-tok" } },
+    { host: "api.anthropic.com", method: "POST", path: "/api/artifacts", headers: { Authorization: jwtHeader }, body: "{}" },
+    { host: "api.anthropic.com", method: "GET", path: "/api/frame", headers: { Authorization: "Bearer sess-tok" } },
+    { host: "api.anthropic.com", method: "GET", path: "/v1/pages", headers: { Authorization: "Bearer sess-tok" } },
+    { host: "api.anthropic.com", method: "GET", path: "/v1/code/mcp/ccr-artifacts/", headers: { Authorization: "Bearer sess-tok" } },
+    { host: "api.anthropic.com", method: "POST", path: "/v1/code/mcp/ccr-artifacts/sse", headers: { Authorization: "Bearer sess-tok" }, body: "{}" },
+    { host: "api.anthropic.com", method: "GET", path: "/v1/files", headers: { Authorization: "Bearer sess-tok" } },
+    { host: "api.anthropic.com", method: "POST", path: "/v1/files", headers: { Authorization: "Bearer sess-tok" }, body: "{}" },
+    { host: "mcp-proxy.anthropic.com", method: "GET", path: "/mcp", headers: { Authorization: "Bearer sess-tok" } },
+    {
+      host: "mcp-proxy.anthropic.com",
+      method: "POST",
+      path: "/mcp",
+      headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 7, method: "tools/list" }),
+    },
+    {
+      host: "api.anthropic.com",
+      method: "POST",
+      path: "/api/artifacts/mcp",
+      headers: { Authorization: jwtHeader, "Content-Type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 8, method: "tools/call", params: { name: "read_artifact" } }),
+    },
+  ];
+  for (const tc of blockCases) {
+    const r = await proxyHttpsRequest(server.port, pki.caPem, tc);
+    assert.equal(r.statusCode, 403);
+    const parsed = JSON.parse(r.body);
+    assert.equal(parsed.error, "personal_pin_blocked_by_mode");
+    assert.equal(parsed.mode, "block");
+  }
+  assert.equal(capturedRequests.length, hitsBeforeBlock);
+  assert.equal(server.healthSnapshot().counts.artifacts_blocked, expectedRoBlocks + blockCases.length);
+
+  // Inference & RC still work in block mode
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-opus-4-6" }),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer sess-tok");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/environments/bridge",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({}),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer pin-tk1");
+
+  // 4. Hot-reload all-to-one -> read-only -> block -> all-to-one cycle restores normal pinned writes
+  const toRoAgain = await localHttpJson(
+    server.port,
+    "POST",
+    "/__personal_pin_config",
+    { artifactMode: "read-only" },
+    {},
+    server.controlToken,
+  );
+  assert.equal(toRoAgain.statusCode, 200);
+  assert.equal(toRoAgain.json.artifactMode, "read-only");
+
+  const toBlockAgain = await localHttpJson(
+    server.port,
+    "POST",
+    "/__personal_pin_config",
+    { artifactMode: "block" },
+    {},
+    server.controlToken,
+  );
+  assert.equal(toBlockAgain.statusCode, 200);
+  assert.equal(toBlockAgain.json.artifactMode, "block");
+
+  const backToOne = await localHttpJson(
+    server.port,
+    "POST",
+    "/__personal_pin_config",
+    { artifactMode: "all-to-one" },
+    {},
+    server.controlToken,
+  );
+  assert.equal(backToOne.statusCode, 200);
+  assert.equal(backToOne.json.artifactMode, "all-to-one");
+  assert.equal(backToOne.json.pinArtifacts, true);
+  assert.equal(backToOne.json.artifactReadFallbackEnabled, true);
+  assert.equal(loadPersistedConfig(configFile).artifactMode, "all-to-one");
+
+  resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/api/artifacts",
+    headers: { Authorization: "Bearer sess-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ title: "allowed-again" }),
+  });
+  assert.equal(resp.statusCode, 200);
+  assert.equal(JSON.parse(resp.body).authSeen, "Bearer pin-tk1");
+
+  // 5. CLI non-TTY help/modeUsage and persisted block startup via CLI ensure
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const cliStateDir = join(tmpDir, "cli-state");
+  const cliPort = await getFreePort();
+  const cliEnv = { ...process.env, PERSONAL_PIN_STATE_DIR: cliStateDir };
+  delete cliEnv.XDG_STATE_HOME;
+  const setBlockCli = spawnSync(process.execPath, [daemonScript, "block", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(setBlockCli.status, 0);
+  assert.match(setBlockCli.stdout, /Artifact mode saved: block/);
+  const usageCli = spawnSync(process.execPath, [daemonScript, "--port", String(cliPort)], { encoding: "utf8", env: cliEnv });
+  assert.equal(usageCli.status, 0);
+  assert.match(usageCli.stdout, /4\. read-only:/);
+  assert.match(usageCli.stdout, /5\. block:/);
+  assert.match(usageCli.stdout, /6\. off:/);
+  const helpCli = spawnSync(process.execPath, [daemonScript, "--help"], { encoding: "utf8", env: cliEnv });
+  assert.equal(helpCli.status, 0);
+  assert.match(helpCli.stdout, /all-to-one \| all-to-all \| one-to-one \| read-only \| block \| off/);
+
+  let cliPid = null;
+  t.after(async () => {
+    if (cliPid) {
+      try {
+        process.kill(cliPid, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const probe = await probeDaemonHealth(cliPort, "", 150);
+        if (probe.status === "offline") break;
+      }
+    }
+  });
+  const ensureBlockCli = spawnSync(
+    process.execPath,
+    [daemonScript, "ensure", "--json", "--port", String(cliPort)],
+    { encoding: "utf8", env: cliEnv },
+  );
+  assert.equal(ensureBlockCli.status, 0, ensureBlockCli.stderr);
+  const ensureBlockHealth = JSON.parse(ensureBlockCli.stdout);
+  cliPid = ensureBlockHealth.pid;
+  assert.equal(ensureBlockHealth.ok, true);
+  assert.equal(ensureBlockHealth.artifactMode, "block");
+  assert.equal(ensureBlockHealth.pinArtifacts, false);
+  assert.equal(ensureBlockHealth.artifactReadFallbackEnabled, false);
+  assert.equal(ensureBlockHealth.counts.artifacts_blocked, 0);
+});
+
+test("hooks/register.ts supports read-only and block aliases, preserves them when pinArtifacts is false, and updates $.ui.status badges", async () => {
+  // 1. userConfig preserves explicit read-only and block even if pinArtifacts is false
+  for (const mode of ["read-only", "block"]) {
+    const hCfg = createHookHarness(
+      { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118, artifactMode: mode, pinArtifacts: false },
+      {
+        processRun: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: mode }),
+          stderr: "",
+        }),
+      },
+    );
+    await hCfg.handlers.get("session.start")(hCfg.$, {}, async () => ({}));
+    assert.ok(hCfg.runCalls[0].includes("--artifact-mode"));
+    assert.equal(hCfg.runCalls[0][hCfg.runCalls[0].indexOf("--artifact-mode") + 1], mode);
+    const expectedBadge =
+      mode === "read-only" ? "personal-pin: work@example.com · read-only" : "personal-pin: block (rc pinned)";
+    assert.equal(hCfg.statuses.at(-1), expectedBadge);
+  }
+
+  // 2. Live /personal-pin commands & aliases update $.ui.status for read-only and block (both pinRemoteControl true/false)
+  const hLive = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
+    {
+      processRun: async (argv) => {
+        if (argv.includes("ensure")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one" }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    },
+  );
+  await hLive.handlers.get("session.start")(hLive.$, {}, async () => ({}));
+  assert.match(hLive.registeredCommands[0]?.argumentHint || "", /\bread-only\|block\b/);
+
+  for (const cmdArgs of ["read-only", "ro", "mode somente-leitura", "no_upload"]) {
+    await hLive.handlers.get("command.run")(hLive.$, { args: cmdArgs });
+    assert.equal(hLive.statuses.at(-1), "personal-pin: work@example.com · read-only");
+  }
+  for (const cmdArgs of ["block", "mode deny", "bloqueado", "none"]) {
+    await hLive.handlers.get("command.run")(hLive.$, { args: cmdArgs });
+    assert.equal(hLive.statuses.at(-1), "personal-pin: block (rc pinned)");
+  }
+
+  const hNoRcBlock = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", pinRemoteControl: false },
+    {
+      processRun: async (argv) => {
+        if (argv.includes("ensure")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one" }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    },
+  );
+  await hNoRcBlock.handlers.get("session.start")(hNoRcBlock.$, {}, async () => ({}));
+  await hNoRcBlock.handlers.get("command.run")(hNoRcBlock.$, { args: "block" });
+  assert.equal(hNoRcBlock.statuses.at(-1), "personal-pin: block");
+
+  const helpOut = await hLive.handlers.get("command.run")(hLive.$, { args: "help" });
+  assert.match(helpOut.text, /read-only \| block/);
+  const invalidModeOut = await hLive.handlers.get("command.run")(hLive.$, { args: "mode bogus" });
+  assert.match(invalidModeOut.text, /read-only, block, off/);
 });
