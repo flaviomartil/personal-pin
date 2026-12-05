@@ -4,59 +4,95 @@ Claude Code plugin and selective local MITM proxy that pins **Artifacts** (`/art
 
 Keeping inference on the session account avoids cross-organization thinking-signature errors (`Claude can't use thinking from another organization`) and preserves per-account usage limits, while keeping all your shared Artifacts and Remote Control sessions consolidated under one account.
 
+## Support & Compatibility Matrix
+
+| Platform / Runtime | Status | Details |
+| :--- | :--- | :--- |
+| **Linux** | Supported | Reads `.credentials.json` + XDG state (`~/.local/state/personal-pin`); trusts the local CA via `trust anchor` (Arch/Fedora/RHEL), `update-ca-certificates` (Debian/Ubuntu), or `NODE_EXTRA_CA_CERTS`. |
+| **macOS** | Supported | Auto-reads and refreshes Keychain credentials (`"Claude Code-credentials"`) for the `default` account; named `CLAUDE_CONFIG_DIR` accounts on macOS require `.credentials.json` or pinning `default`; trusts the local CA via `~/Library/Keychains/login.keychain-db` or `NODE_EXTRA_CA_CERTS`. |
+| **Windows** | Not supported | Fails cleanly on `win32` (`setup` reports unsupported platform). |
+| **Runtime** | Required | **Node.js `>= 22.21.0`** (`NODE_USE_ENV_PROXY=1`), **`openssl`** on `PATH`, and **Claude Code CLI `>= 2.1.293`** (local CLI plugin; `claude.ai` web catalog disallows `bin/`). |
+
 ## Prerequisites
 
 - **Node.js `>= 22.21.0`** (required for `NODE_USE_ENV_PROXY=1` built-in proxy support)
 - **`openssl`** available on `PATH` (used to generate the local EC P-256 CA and leaf certificates)
-- **Claude Code `>= 2.1.293`** (required for `hooks/hooks.json` `modules` plugin hooks; single-step `/plugin install` requires `>= 2.1.275`)
-- Linux or macOS
+- **Claude Code CLI `>= 2.1.293`** (required for `hooks/hooks.json` `modules` plugin hooks; single-step `/plugin install` requires `>= 2.1.275`; local CLI plugin only — `claude.ai` web catalog disallows `bin/`)
+- **Linux or macOS** (Windows is not supported)
 
-## Installation
+## Quick Start (2-minute setup)
 
-### Install from Marketplace (Claude Code >= 2.1.275)
+1. **Install the plugin**:
+   ```bash
+   # Inside Claude Code (>= 2.1.275)
+   /plugin install personal-pin --marketplace flaviomartil/personal-pin
+   ```
+   Or load directly from a local clone:
+   ```bash
+   git clone https://github.com/flaviomartil/personal-pin.git
+   cd personal-pin
+   claude --plugin-dir .
+   ```
 
-```bash
-/plugin install personal-pin --marketplace flaviomartil/personal-pin
-```
+2. **Trust the local MITM CA in one command**:
+   Run the one-command setup in your terminal (choose `--shell` to add `NODE_EXTRA_CA_CERTS` to `~/.zshrc` or `~/.bashrc`, or `--system` for the OS trust store):
+   ```bash
+   node ./bin/pin-daemon.mjs setup --shell
+   # Or, if personal-pin is linked on PATH:
+   personal-pin setup --shell
+   # Or install into the OS trust store (macOS login Keychain / Linux CA store instructions):
+   node ./bin/pin-daemon.mjs setup --system
+   ```
+   Then **restart your terminal and Claude Code** so the parent process picks up the CA trust. Inside any Claude Code session, you can also run `/personal-pin setup` to print copy-paste setup commands without modifying files.
 
-### Load Locally from a Clone
+3. **Run 2 accounts natively without external wrappers**:
+   Keep your personal Claude account logged in as `default` in `~/.claude` (`targetAccount: "default"` is the plugin default), and launch work sessions with `CLAUDE_CONFIG_DIR`:
+   ```bash
+   CLAUDE_CONFIG_DIR=~/.claude/accounts/work claude
+   ```
+   Your `work` session sends inference (`POST /v1/messages`) on your work quota and organization, while Artifacts and Remote Control (`/rc` or typing `rc`) stay pinned to your `default` personal account.
 
-```bash
-git clone https://github.com/flaviomartil/personal-pin.git
-cd personal-pin
-claude --plugin-dir .
-```
+## Plugin Validation
 
-### Validate Plugin Manifest and Hooks
+Validate the plugin manifest and hook module locally with:
 
 ```bash
 claude plugin validate .
 ```
 
-> **Note on `claude.ai` directory validation**: `claude plugin validate` reports informational warnings that `claude.ai` catalog submissions disallow `bin/` (`bin/pin-daemon.mjs`) and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally without moving it.
+> **Note on `claude.ai` directory validation**: `claude plugin validate` reports informational warnings that `claude.ai` catalog submissions disallow `bin/` (`bin/pin-daemon.mjs`) and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally as a local CLI plugin without moving it.
 
 ## Trusting the Local MITM CA
 
-On first start, `pin-daemon.mjs` generates a standalone local EC P-256 Certificate Authority at:
+On first start (or when running `setup` / `trust-ca`), `pin-daemon.mjs` generates a standalone local EC P-256 Certificate Authority at:
 
 ```text
 $XDG_STATE_HOME/personal-pin/certs/ca.pem   (default: ~/.local/state/personal-pin/certs/ca.pem)
 ```
 
-Because Node.js reads `NODE_EXTRA_CA_CERTS` at process startup, export it before starting Claude Code (or install the CA into your OS trust store):
+Because Node.js reads `NODE_EXTRA_CA_CERTS` at process startup, use `setup` to configure trust before starting Claude Code (or install the CA into your OS trust store):
 
 ```bash
-# Print the CA path, trust status, and OS-specific commands
+# Recommended: check prerequisites/CA status and append NODE_EXTRA_CA_CERTS to ~/.zshrc or ~/.bashrc
+node ./bin/pin-daemon.mjs setup --shell
+
+# Or configure/inspect OS trust store installation (macOS login.keychain-db, Linux trust anchor / update-ca-certificates)
+node ./bin/pin-daemon.mjs setup --system
+
+# Non-mutating check + copy-paste commands (also invoked by /personal-pin setup)
+node ./bin/pin-daemon.mjs setup --print
+
+# Print the CA path, trust status, and manual commands
 node ./bin/pin-daemon.mjs trust-ca
 ```
 
-Add this to your shell profile (`~/.zshrc` or `~/.bashrc`) after running `trust-ca` (or `ensure`) once:
+Manual shell profile line (`~/.zshrc` or `~/.bashrc`) if you prefer adding it by hand:
 
 ```bash
 export NODE_EXTRA_CA_CERTS="${XDG_STATE_HOME:-$HOME/.local/state}/personal-pin/certs/ca.pem"
 ```
 
-Or install into the OS trust store:
+Manual OS trust store commands:
 
 - **macOS (login Keychain)**:
   ```bash
@@ -72,7 +108,7 @@ Or install into the OS trust store:
   sudo trust anchor ~/.local/state/personal-pin/certs/ca.pem
   ```
 
-At `session.start`, `hooks/register.ts` also propagates `NODE_EXTRA_CA_CERTS` (if not already set) to child Bash tools and MCP servers spawned inside the session, and surfaces a toast/command hint (`/personal-pin trust-ca`) if the parent process started without CA trust configured.
+At `session.start`, `hooks/register.ts` also propagates `NODE_EXTRA_CA_CERTS` (if not already set) to child Bash tools and MCP servers spawned inside the session, checks whether the CA is trusted in either the environment (`caTrustedInEnv`) or the OS trust store (`caTrustedInOs`), and surfaces a toast/log hint recommending `personal-pin setup --shell` (or `/personal-pin setup`) if neither is configured.
 
 ## Features
 
@@ -192,7 +228,7 @@ sequenceDiagram
 ## Multi-Account Credentials
 
 - **`default` account**: Reads `~/.claude/.credentials.json` and `~/.claude.json`. On macOS (`darwin`), if `~/.claude/.credentials.json` is missing, `pin-daemon.mjs` automatically reads and refreshes credentials stored in the macOS Keychain under service `"Claude Code-credentials"`.
-- **Named accounts** (for example `personal`, `work`, `client-a`): Resolved under `PERSONAL_PIN_ACCOUNTS_DIR` or `CLAUDE_ACCOUNTS_DIR` (defaults to `~/.claude/accounts/<account>/.credentials.json` and `.claude.json`).
+- **Named accounts** (for example `personal`, `work`, `client-a`): Resolved under `PERSONAL_PIN_ACCOUNTS_DIR` or `CLAUDE_ACCOUNTS_DIR` (defaults to `~/.claude/accounts/<account>/.credentials.json` and `.claude.json`). On macOS, named `CLAUDE_CONFIG_DIR` accounts require a `.credentials.json` file in that directory to be read or pinned (if you use Keychain-only storage, keep your personal account as `default` and launch other sessions via `CLAUDE_CONFIG_DIR=... claude`).
 - **Account naming rule**: Account names must match `/^[a-z0-9][a-z0-9._-]{0,63}$/i`. Symlinks inside account directories and credential files are rejected.
 
 ## Plugin Configuration (`userConfig`)
@@ -217,6 +253,13 @@ Configure these fields in Claude Code (`/config` or `settings.json` under `plugi
 # Interactive mode selector (when running in a TTY)
 node ./bin/pin-daemon.mjs
 
+# One-command CA trust setup (interactive in TTY, or explicit mode)
+node ./bin/pin-daemon.mjs setup
+node ./bin/pin-daemon.mjs setup --shell
+node ./bin/pin-daemon.mjs setup --shell --rc ~/.zshrc
+node ./bin/pin-daemon.mjs setup --system --yes
+node ./bin/pin-daemon.mjs setup --print
+
 # Ensure daemon is running / restart / inspect status
 node ./bin/pin-daemon.mjs ensure --account personal --email you@example.com --port 43118
 node ./bin/pin-daemon.mjs restart
@@ -231,12 +274,17 @@ node ./bin/pin-daemon.mjs one-to-one
 node ./bin/pin-daemon.mjs off
 ```
 
-Add `--json` to `ensure`, `restart`, `status`, or `trust-ca` for machine-readable JSON output.
+Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machine-readable JSON output.
 
 ### CLI Flags
 
 | Flag | Values | Description |
 | :--- | :--- | :--- |
+| `--shell` | Flag (`setup` only) | Idempotently write `export NODE_EXTRA_CA_CERTS=...` to your shell profile (`~/.zshrc` or `~/.bashrc`, or `--rc`). |
+| `--system` | Flag (`setup` only) | Install the CA into the OS trust store (`login.keychain-db` on macOS with `--yes` or prompt; prints/applies `trust anchor` or `update-ca-certificates` on Linux). |
+| `--print` | Flag (`setup` only) | Non-mutating check: print platform/Node/`openssl` status, CA trust state, and copy-paste commands. |
+| `--rc <path>` | File path inside `$HOME` | Target shell profile path for `setup --shell` (non-symlink inside `$HOME`). |
+| `--yes` / `-y` | Flag (`setup` only) | Confirm non-interactive OS trust store installation for `setup --system` when supported. |
 | `--account <name>` | Validated identifier | Pinned account name (`default` or under `CLAUDE_ACCOUNTS_DIR`). |
 | `--email <email>` | String (allows `""`) | Optional display email label. |
 | `--port <port>` | `1..65535` | Local proxy listen port (default `43118`). |
@@ -246,13 +294,14 @@ Add `--json` to `ensure`, `restart`, `status`, or `trust-ca` for machine-readabl
 | `--pin-rc <0\|1>` | `0` or `1` | Enable or disable Remote Control pinning. |
 | `--upstream-direct <0\|1>` | `0` or `1` | Send pinned RC/artifacts directly without upstream proxy (`1`, default) or route them via `--upstream-proxy-port` (`0`). |
 | `--upstream-proxy-port <port>` | `0..65535` | Optional upstream HTTP `CONNECT` proxy port (`0` disables chaining). |
-| `--json` | Flag | Output JSON from `ensure`, `restart`, `status`, or `trust-ca`. |
+| `--json` | Flag | Output JSON from `ensure`, `restart`, `status`, `setup`, or `trust-ca`. |
 
 ### Claude Code Slash Command (`/personal-pin`) and `rc`
 
 Inside any Claude Code session:
 
 - `/personal-pin status` — show live daemon status, CA trust info, and counters
+- `/personal-pin setup` — print non-mutating CA trust checks and copy-paste `setup --shell` / `--system` commands (`pin-daemon.mjs setup --print`)
 - `/personal-pin json` — print raw health JSON
 - `/personal-pin mode` — list artifact modes
 - `/personal-pin all-to-one` | `all-to-all` | `one-to-one` | `off` — switch mode live

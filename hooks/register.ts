@@ -30,6 +30,7 @@ const COMMAND_USAGE = [
   "[personal-pin] Usage: /personal-pin <subcommand>",
   "Subcommands:",
   "  status                         Show proxy status, pinned account, and counters",
+  "  setup                          Show copy-paste commands to trust the local MITM CA",
   "  json                           Output machine-readable daemon health JSON",
   "  mode                           Show available artifact modes",
   "  mode <mode> | <mode>           Switch artifact mode live (all-to-one | all-to-all | one-to-one | off)",
@@ -336,7 +337,7 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: "personal-pin",
       description: `Status and control for pinned Artifacts and Remote Control (/rc) on ${cfg.targetLabel}`,
-      argumentHint: "[status|mode|all-to-one|all-to-all|one-to-one|off|rc|restart|trust-ca|json|help]",
+      argumentHint: "[status|setup|mode|all-to-one|all-to-all|one-to-one|off|rc|restart|trust-ca|json|help]",
     });
 
     if (cfg.configError) {
@@ -387,10 +388,12 @@ export const register: Register = (on, options) => {
 
       const caTrustedInSession =
         health.caTrusted === true ||
+        health.caTrustedInOs === true ||
+        health.caTrustedInEnv === true ||
         (caCertPath !== "" && (existingExtraCa === caCertPath || existingSslCertFile === caCertPath));
 
       if (health.caTrusted === false && !caTrustedInSession && caCertPath) {
-        const caMsg = `[personal-pin] Local MITM CA is not set in NODE_EXTRA_CA_CERTS (${sanitizeOneLine(caCertPath)}). Run "/personal-pin trust-ca" or export NODE_EXTRA_CA_CERTS before starting Claude Code if TLS fails.`;
+        const caMsg = `[personal-pin] Local MITM CA is not trusted yet (${sanitizeOneLine(caCertPath)}). Run "personal-pin setup --shell" (or "/personal-pin setup") and restart Claude Code if TLS fails.`;
         $.ui.toast(caMsg, { timeoutMs: 8000 });
         $.ui.log(caMsg, { to: "debug" });
       }
@@ -490,7 +493,13 @@ export const register: Register = (on, options) => {
       return runTextCommand($, runtimeState, directMode, [directMode, "--port", String(cfg.proxyPort)]);
     }
 
-    if (headRaw !== "status" && headRaw !== "json" && headRaw !== "restart" && headRaw !== "trust-ca") {
+    if (
+      headRaw !== "status" &&
+      headRaw !== "setup" &&
+      headRaw !== "json" &&
+      headRaw !== "restart" &&
+      headRaw !== "trust-ca"
+    ) {
       return {
         text: `[personal-pin] Unknown subcommand "${sanitizeOneLine(parts[0] || "")}".\n\n${COMMAND_USAGE}`,
       };
@@ -511,17 +520,19 @@ export const register: Register = (on, options) => {
     }
 
     const actionArgs =
-      headRaw === "trust-ca"
-        ? ["trust-ca", "--port", String(cfg.proxyPort)]
-        : [
-            headRaw,
-            "--account",
-            cfg.targetAccount,
-            "--email",
-            cfg.targetEmail,
-            "--port",
-            String(cfg.proxyPort),
-          ];
+      headRaw === "setup"
+        ? ["setup", "--print"]
+        : headRaw === "trust-ca"
+          ? ["trust-ca", "--port", String(cfg.proxyPort)]
+          : [
+              headRaw,
+              "--account",
+              cfg.targetAccount,
+              "--email",
+              cfg.targetEmail,
+              "--port",
+              String(cfg.proxyPort),
+            ];
 
     return runTextCommand($, runtimeState, headRaw, actionArgs);
   });

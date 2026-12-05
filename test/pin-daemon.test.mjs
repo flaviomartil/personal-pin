@@ -37,6 +37,8 @@ import {
   formatStatus,
   isArtifactsMcpRpcPath,
   isBlockedConnectTarget,
+  isCaTrustedInEnv,
+  isCaTrustedInOs,
   isJwtBearer,
   isRcWorkerPath,
   isReadOnlyArtifactRpcBody,
@@ -46,10 +48,13 @@ import {
   parseHostPort,
   postConfigUpdate,
   probeDaemonHealth,
+  resolveShellRcPath,
   resolveStateDir,
   rewritePinnedHeaders,
+  runSetup,
   sanitizeText,
   savePersistedConfig,
+  updateShellRcFile,
 } from "../bin/pin-daemon.mjs";
 import { register as registerPluginHooks } from "../hooks/register.ts";
 
@@ -1761,6 +1766,7 @@ test("CLI non-TTY commands (mode, usage, trust-ca, --help, XDG state dir, Englis
 
   const helpRes = spawnSync(process.execPath, [daemonScript, "--help"], { encoding: "utf8", env });
   assert.equal(helpRes.status, 0);
+  assert.match(helpRes.stdout, /setup/);
   assert.match(helpRes.stdout, /trust-ca/);
   assert.match(helpRes.stdout, /NODE_EXTRA_CA_CERTS/);
 
@@ -1771,6 +1777,8 @@ test("CLI non-TTY commands (mode, usage, trust-ca, --help, XDG state dir, Englis
   assert.equal(trustJson.caSource, "standalone");
   assert.equal(trustJson.caCertPath, join(xdgState, "personal-pin", "certs", "ca.pem"));
   assert.equal(trustJson.caTrusted, false);
+  assert.equal(trustJson.caTrustedInEnv, false);
+  assert.equal(trustJson.caTrustedInOs, false);
 
   assert.equal(resolveStateDir({ HOME: tmpHome }), join(tmpHome, ".local", "state", "personal-pin"));
   assert.equal(resolveStateDir({ HOME: tmpHome, XDG_STATE_HOME: xdgState }), join(xdgState, "personal-pin"));
@@ -1865,6 +1873,9 @@ test("ensureLocalCa, permissions (0700/0600), standalone CA end-to-end TLS hands
   assert.equal(healthRes.statusCode, 200);
   assert.equal(healthRes.json.caCertPath, join(serverCertDir, "ca.pem"));
   assert.equal(healthRes.json.caSource, "standalone");
+  assert.equal(typeof healthRes.json.caTrustedInEnv, "boolean");
+  assert.equal(typeof healthRes.json.caTrustedInOs, "boolean");
+  assert.equal(healthRes.json.caTrustedInEnv, false);
   assert.equal(healthRes.json.upstreamProxyPort, 0);
 
   // End-to-end TLS handshake using generated standalone CA!
@@ -2671,8 +2682,41 @@ test("parseArgs and formatStatus support optional upstream proxy env/flag and ba
     { port: 43118 },
   );
   assert.match(statusText, /direct \(no upstream proxy\)/);
-  assert.match(statusText, /NOT trusted via NODE_EXTRA_CA_CERTS/);
+  assert.match(statusText, /NOT trusted/);
+  assert.match(statusText, /personal-pin setup/);
   assert.match(statusText, /personal-pin trust-ca/);
+
+  const osTrustedText = formatStatus(
+    {
+      ok: true,
+      pid: 1234,
+      port: 43118,
+      account: "default",
+      caCertPath: "/tmp/example/ca.pem",
+      caSource: "standalone",
+      caTrusted: true,
+      caTrustedInEnv: false,
+      caTrustedInOs: true,
+    },
+    { port: 43118 },
+  );
+  assert.match(osTrustedText, /\(trusted in OS\)/);
+
+  const bothTrustedText = formatStatus(
+    {
+      ok: true,
+      pid: 1234,
+      port: 43118,
+      account: "default",
+      caCertPath: "/tmp/example/ca.pem",
+      caSource: "standalone",
+      caTrusted: true,
+      caTrustedInEnv: true,
+      caTrustedInOs: true,
+    },
+    { port: 43118 },
+  );
+  assert.match(bothTrustedText, /\(trusted in env \+ OS\)/);
 });
 
 function createHookHarness(options = {}, overrides = {}) {
@@ -2777,17 +2821,24 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
   assert.equal(hOk.envMap.get("HTTP_PROXY"), "http://127.0.0.1:43118");
   assert.equal(hOk.envMap.get("NODE_USE_ENV_PROXY"), "1");
   assert.equal(hOk.envMap.get("NODE_EXTRA_CA_CERTS"), "/state/ca.pem");
-  assert.ok(hOk.toasts.some((t) => t.msg.includes("Local MITM CA is not set in NODE_EXTRA_CA_CERTS")));
+  assert.ok(hOk.toasts.some((t) => t.msg.includes("Local MITM CA is not trusted yet")));
+  assert.ok(hOk.toasts.some((t) => t.msg.includes("personal-pin setup --shell")));
+  assert.ok(hOk.toasts.some((t) => t.msg.includes("/personal-pin setup")));
 
-  // 2. When NODE_EXTRA_CA_CERTS or SSL_CERT_FILE already matches caCertPath, stale daemon caTrusted=false must NOT emit untrusted-CA toast
-  for (const env of [{ NODE_EXTRA_CA_CERTS: "/state/ca.pem" }, { SSL_CERT_FILE: "/state/ca.pem" }]) {
+  // 2. When NODE_EXTRA_CA_CERTS/SSL_CERT_FILE matches caCertPath or caTrustedInOs is true, untrusted-CA toast must NOT emit
+  for (const [env, stdoutPayload] of [
+    [{ NODE_EXTRA_CA_CERTS: "/state/ca.pem" }, { ok: true, caCertPath: "/state/ca.pem", caTrusted: false }],
+    [{ SSL_CERT_FILE: "/state/ca.pem" }, { ok: true, caCertPath: "/state/ca.pem", caTrusted: false }],
+    [{}, { ok: true, caCertPath: "/state/ca.pem", caTrusted: false, caTrustedInOs: true }],
+    [{}, { ok: true, caCertPath: "/state/ca.pem", caTrusted: true, caTrustedInOs: true, caTrustedInEnv: false }],
+  ]) {
     const hTrusted = createHookHarness(
       { targetAccount: "default", proxyPort: 43118 },
       {
         env,
         processRun: async () => ({
           exitCode: 0,
-          stdout: JSON.stringify({ ok: true, caCertPath: "/state/ca.pem", caTrusted: false }),
+          stdout: JSON.stringify(stdoutPayload),
           stderr: "",
         }),
       },
@@ -2864,6 +2915,38 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
   assert.equal(hCmd.envMap.get("HTTPS_PROXY"), "http://127.0.0.1:44118");
   assert.equal(hCmd.envMap.get("NODE_USE_ENV_PROXY"), "1");
 
+  // /personal-pin setup invokes `pin-daemon.mjs setup --print` (non-mutating) and rejects extra args
+  const hSetupCmd = createHookHarness(
+    { targetAccount: "work", proxyPort: 44118 },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: "[personal-pin] Setup Check\n  personal-pin setup --shell\n",
+        stderr: "",
+      }),
+    },
+  );
+  await hSetupCmd.handlers.get("session.start")(hSetupCmd.$, {}, async () => ({}));
+  assert.match(hSetupCmd.registeredCommands[0]?.argumentHint || "", /\bsetup\b/);
+  const setupCmdOut = await hSetupCmd.handlers.get("command.run")(hSetupCmd.$, { args: "setup" });
+  assert.deepEqual(hSetupCmd.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "setup",
+    "--print",
+  ]);
+  assert.match(setupCmdOut.text, /personal-pin setup --shell/);
+
+  const setupExtraRunsBefore = hSetupCmd.runCalls.length;
+  const setupExtraOut = await hSetupCmd.handlers.get("command.run")(hSetupCmd.$, { args: "setup --shell" });
+  assert.equal(hSetupCmd.runCalls.length, setupExtraRunsBefore);
+  assert.match(setupExtraOut.text, /not allowed/);
+  const setupPosExtraOut = await hSetupCmd.handlers.get("command.run")(hSetupCmd.$, { args: "setup extra" });
+  assert.equal(hSetupCmd.runCalls.length, setupExtraRunsBefore);
+  assert.match(setupPosExtraOut.text, /Unexpected extra arguments after "setup"/);
+  const helpCmdOut = await hSetupCmd.handlers.get("command.run")(hSetupCmd.$, { args: "help" });
+  assert.match(helpCmdOut.text, /\bsetup\b/);
+
   // 2. node ENOENT fallback skips consecutive control-char PERSONAL_PIN_NODE & NVM_BIN (regression for /g lastIndex bug)
   const hFallback = createHookHarness(
     { targetAccount: "default", proxyPort: 43118 },
@@ -2928,4 +3011,481 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     ),
   );
   assert.equal(catchNextCalled, true);
+});
+
+test("parseArgs validates setup flags (--shell, --system, --print, --rc, --yes/-y, --json) and rejects invalid combinations", () => {
+  const shellCfg = parseArgs(["node", "pin-daemon.mjs", "setup", "--shell", "--rc", "~/.zshrc", "--yes", "--json"]);
+  assert.equal(shellCfg.cmd, "setup");
+  assert.equal(shellCfg.setupMode, "shell");
+  assert.equal(shellCfg.setupRc, "~/.zshrc");
+  assert.equal(shellCfg.setupYes, true);
+  assert.equal(shellCfg.json, true);
+
+  const sysCfg = parseArgs(["node", "pin-daemon.mjs", "setup", "--system", "-y"]);
+  assert.equal(sysCfg.cmd, "setup");
+  assert.equal(sysCfg.setupMode, "system");
+  assert.equal(sysCfg.setupYes, true);
+
+  const printCfg = parseArgs(["node", "pin-daemon.mjs", "setup", "--print"]);
+  assert.equal(printCfg.cmd, "setup");
+  assert.equal(printCfg.setupMode, "print");
+
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--shell", "--system"]), /mutually exclusive/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--shell", "--print"]), /mutually exclusive/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--system", "--print"]), /mutually exclusive/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--rc"]), /Missing value for --rc/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--rc", ""]), /Invalid --rc path/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--rc", "   "]), /Invalid --rc path/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "--rc", "--yes"]), /Invalid --rc path/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "status", "--shell"]), /only valid with "setup"/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "setup", "extra"]), /Unexpected positional argument/);
+});
+
+test("setup CLI --print, --json, and --shell --rc (idempotency, symlink rejection, outside-$HOME rejection)", (t) => {
+  const tmpRoot = mkdtempSync(join(tmpdir(), "personal-pin-setup-cli-"));
+  t.after(() => rmSync(tmpRoot, { recursive: true, force: true }));
+
+  const tmpHome = join(tmpRoot, "home");
+  const outsideDir = join(tmpRoot, "outside");
+  const xdgState = join(tmpRoot, "xdg-state");
+  mkdirSync(tmpHome, { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const baseEnv = {
+    ...process.env,
+    HOME: tmpHome,
+    XDG_STATE_HOME: xdgState,
+    SHELL: "/bin/bash",
+  };
+  delete baseEnv.PERSONAL_PIN_STATE_DIR;
+  delete baseEnv.PERSONAL_PIN_UPSTREAM_CA_CERT;
+  delete baseEnv.PERSONAL_PIN_UPSTREAM_CA_KEY;
+  delete baseEnv.NODE_EXTRA_CA_CERTS;
+  delete baseEnv.SSL_CERT_FILE;
+
+  const expectedCaPath = join(xdgState, "personal-pin", "certs", "ca.pem");
+  const expectedExport = `export NODE_EXTRA_CA_CERTS="${expectedCaPath}" # personal-pin`;
+
+  // 1. Non-TTY default `setup` behaves like `--print` (non-mutating)
+  const defaultNonTtyRes = spawnSync(process.execPath, [daemonScript, "setup"], { encoding: "utf8", env: baseEnv });
+  assert.equal(defaultNonTtyRes.status, 0);
+  assert.match(defaultNonTtyRes.stdout, /Setup Check/);
+  assert.match(defaultNonTtyRes.stdout, /personal-pin setup --shell/);
+  assert.match(defaultNonTtyRes.stdout, /personal-pin setup --system/);
+  assert.equal(existsSync(join(tmpHome, ".bashrc")), false);
+
+  // 2. Explicit `setup --print` outputs exact CA path and commands
+  const printRes = spawnSync(process.execPath, [daemonScript, "setup", "--print"], { encoding: "utf8", env: baseEnv });
+  assert.equal(printRes.status, 0);
+  assert.ok(printRes.stdout.includes(expectedCaPath));
+  assert.ok(printRes.stdout.includes(expectedExport));
+
+  // 3. `setup --json` reports full structured metadata before and after NODE_EXTRA_CA_CERTS is set
+  const jsonUntrustedRes = spawnSync(process.execPath, [daemonScript, "setup", "--json"], {
+    encoding: "utf8",
+    env: baseEnv,
+  });
+  assert.equal(jsonUntrustedRes.status, 0);
+  const jsonUntrusted = JSON.parse(jsonUntrustedRes.stdout);
+  assert.equal(jsonUntrusted.ok, true);
+  assert.equal(jsonUntrusted.supported, true);
+  assert.equal(jsonUntrusted.platform, process.platform);
+  assert.equal(jsonUntrusted.nodeSupported, true);
+  assert.equal(jsonUntrusted.opensslAvailable, true);
+  assert.equal(jsonUntrusted.caCertPath, expectedCaPath);
+  assert.equal(jsonUntrusted.caSource, "standalone");
+  assert.equal(jsonUntrusted.caTrusted, false);
+  assert.equal(jsonUntrusted.caTrustedInEnv, false);
+  assert.equal(jsonUntrusted.caTrustedInOs, false);
+  assert.equal(jsonUntrusted.action, "print");
+  assert.ok(Array.isArray(jsonUntrusted.nextSteps) && jsonUntrusted.nextSteps.length >= 3);
+
+  const jsonTrustedRes = spawnSync(process.execPath, [daemonScript, "setup", "--json"], {
+    encoding: "utf8",
+    env: { ...baseEnv, NODE_EXTRA_CA_CERTS: expectedCaPath },
+  });
+  assert.equal(jsonTrustedRes.status, 0);
+  const jsonTrusted = JSON.parse(jsonTrustedRes.stdout);
+  assert.equal(jsonTrusted.caTrusted, true);
+  assert.equal(jsonTrusted.caTrustedInEnv, true);
+
+  // 4. `setup --shell --rc <tmpRc>` creates file once, updates idempotently on second run, and preserves content
+  const rcFile = join(tmpHome, ".custom-bashrc");
+  writeFileSync(rcFile, 'export PATH="$HOME/.local/bin:$PATH"\n', "utf8");
+
+  const firstShellRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", rcFile],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(firstShellRes.status, 0);
+  assert.match(firstShellRes.stdout, /Restart Claude Code/);
+  const contentAfterFirst = readFileSync(rcFile, "utf8");
+  assert.match(contentAfterFirst, /^export PATH=/m);
+  assert.equal(contentAfterFirst.split("# personal-pin").length - 1, 1);
+  assert.ok(contentAfterFirst.includes(expectedExport));
+
+  const secondShellRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", rcFile, "--json"],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(secondShellRes.status, 0);
+  const secondJson = JSON.parse(secondShellRes.stdout);
+  assert.equal(secondJson.ok, true);
+  assert.equal(secondJson.action, "shell-unchanged");
+  assert.equal(readFileSync(rcFile, "utf8"), contentAfterFirst);
+
+  // Also check updating an older `# personal-pin` entry in place without duplicating
+  writeFileSync(rcFile, 'export NODE_EXTRA_CA_CERTS="/old/ca.pem" # personal-pin\n', "utf8");
+  const updatedShellRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", rcFile, "--json"],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(updatedShellRes.status, 0);
+  assert.equal(JSON.parse(updatedShellRes.stdout).action, "shell");
+  assert.equal(readFileSync(rcFile, "utf8"), `${expectedExport}\n`);
+
+  // 5. Reject symlink rc file and symlink parent directory
+  const symlinkTarget = join(tmpHome, "real-target.rc");
+  writeFileSync(symlinkTarget, "# untouched\n", "utf8");
+  const symlinkRc = join(tmpHome, ".symlink.rc");
+  symlinkSync(symlinkTarget, symlinkRc);
+  const symRes = spawnSync(process.execPath, [daemonScript, "setup", "--shell", "--rc", symlinkRc], {
+    encoding: "utf8",
+    env: baseEnv,
+  });
+  assert.equal(symRes.status, 1);
+  assert.match(symRes.stderr, /symlink/i);
+  assert.equal(readFileSync(symlinkTarget, "utf8"), "# untouched\n");
+
+  const symlinkDir = join(tmpHome, "linkdir");
+  symlinkSync(outsideDir, symlinkDir);
+  const symDirRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", join(symlinkDir, ".bashrc")],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(symDirRes.status, 1);
+  assert.match(symDirRes.stderr, /symlink/i);
+
+  // 6. Reject `--rc` outside `$HOME` (both direct path and traversal)
+  const outsideRc = join(outsideDir, ".bashrc");
+  const outsideRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", outsideRc, "--json"],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(outsideRes.status, 1);
+  const outsideJson = JSON.parse(outsideRes.stdout);
+  assert.equal(outsideJson.ok, false);
+  assert.match(outsideJson.error, /outside HOME/);
+  assert.equal(existsSync(outsideRc), false);
+
+  const traversalRes = spawnSync(
+    process.execPath,
+    [daemonScript, "setup", "--shell", "--rc", join(tmpHome, "..", "outside", ".bashrc")],
+    { encoding: "utf8", env: baseEnv },
+  );
+  assert.equal(traversalRes.status, 1);
+  assert.match(traversalRes.stderr, /outside HOME/);
+});
+
+test("setup handles win32 unsupported platform, outdated Node, missing openssl, system mode, and interactive TTY via DI", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-setup-di-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const tmpHome = join(tmpDir, "home");
+  const stateDir = join(tmpDir, "state");
+  mkdirSync(tmpHome, { recursive: true });
+  const env = { HOME: tmpHome, SHELL: "/bin/zsh", PATH: process.env.PATH || "/usr/bin:/bin" };
+
+  // 1. win32 non-JSON fails cleanly with actionable English message
+  let out = "";
+  let err = "";
+  const winText = await runSetup(
+    { setupMode: "print", json: false },
+    {
+      platform: "win32",
+      env,
+      stateDir,
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: (s) => {
+        err += s;
+      },
+    },
+  );
+  assert.equal(winText.exitCode, 1);
+  assert.equal(winText.result.ok, false);
+  assert.equal(winText.result.supported, false);
+  assert.equal(out, "");
+  assert.match(err, /Unsupported platform "win32"/);
+  assert.match(err, /Linux and macOS/);
+
+  // 2. win32 --json reports { ok: false, supported: false, ... }
+  out = "";
+  err = "";
+  const winJsonRes = await runSetup(
+    { setupMode: "", json: true },
+    {
+      platform: "win32",
+      env,
+      stateDir,
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: (s) => {
+        err += s;
+      },
+    },
+  );
+  assert.equal(winJsonRes.exitCode, 1);
+  assert.equal(err, "");
+  const winParsed = JSON.parse(out);
+  assert.equal(winParsed.ok, false);
+  assert.equal(winParsed.supported, false);
+  assert.equal(winParsed.platform, "win32");
+  assert.equal(winParsed.action, "unsupported");
+  assert.equal(winParsed.caCertPath, null);
+
+  // 3. Outdated Node.js and missing openssl fail cleanly
+  out = "";
+  err = "";
+  const oldNode = await runSetup(
+    { setupMode: "print", json: true },
+    {
+      platform: "linux",
+      nodeVersion: "22.20.9",
+      env,
+      stateDir,
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: (s) => {
+        err += s;
+      },
+    },
+  );
+  assert.equal(oldNode.exitCode, 1);
+  assert.equal(JSON.parse(out).nodeSupported, false);
+  assert.match(JSON.parse(out).error, /Node\.js >= 22\.21\.0/);
+
+  out = "";
+  err = "";
+  const noOpenssl = await runSetup(
+    { setupMode: "print", json: true },
+    {
+      platform: "linux",
+      env,
+      stateDir,
+      spawnFn: () => ({ error: new Error("spawn openssl ENOENT"), status: null, stdout: "", stderr: "" }),
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: (s) => {
+        err += s;
+      },
+    },
+  );
+  assert.equal(noOpenssl.exitCode, 1);
+  assert.equal(JSON.parse(out).opensslAvailable, false);
+  assert.match(JSON.parse(out).error, /openssl/i);
+
+  // 4. macOS default rc resolves to ~/.zshrc, and --system --yes runs `security add-trusted-cert` without sudo
+  assert.equal(resolveShellRcPath("", { HOME: tmpHome, SHELL: "/bin/bash" }, "darwin", { validateForWrite: false }), join(tmpHome, ".bashrc"));
+  writeFileSync(join(tmpHome, ".zshrc"), "# existing\n", "utf8");
+  assert.equal(resolveShellRcPath("", { HOME: tmpHome, SHELL: "/bin/bash" }, "darwin", { validateForWrite: false }), join(tmpHome, ".zshrc"));
+
+  const darwinCalls = [];
+  let darwinTrusted = false;
+  out = "";
+  const darwinSys = await runSetup(
+    { setupMode: "system", setupYes: true, json: true },
+    {
+      platform: "darwin",
+      env,
+      stateDir,
+      spawnFn: (bin, args) => {
+        darwinCalls.push([bin, ...args]);
+        if (bin === "openssl") return { status: 0, stdout: "OpenSSL 3.0.0\n", stderr: "" };
+        if (bin === "security" && args[0] === "verify-cert") {
+          return { status: darwinTrusted ? 0 : 1, stdout: "", stderr: "" };
+        }
+        if (bin === "security" && args[0] === "add-trusted-cert") {
+          darwinTrusted = true;
+          return { status: 0, stdout: "", stderr: "" };
+        }
+        return { status: 1, stdout: "", stderr: "" };
+      },
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: () => {},
+    },
+  );
+  assert.equal(darwinSys.exitCode, 0);
+  assert.equal(darwinSys.result.action, "system");
+  assert.equal(darwinSys.result.caTrustedInOs, true);
+  assert.equal(darwinSys.result.caTrusted, true);
+  assert.ok(
+    darwinCalls.some(
+      (c) =>
+        c[0] === "security" &&
+        c[1] === "add-trusted-cert" &&
+        c.includes("trustRoot") &&
+        c.includes(join(tmpHome, "Library", "Keychains", "login.keychain-db")),
+    ),
+  );
+
+  // 5. Linux --system as non-root (even with --yes) never invokes sudo; prints exact commands
+  const linuxCalls = [];
+  out = "";
+  const linuxSysNonRoot = await runSetup(
+    { setupMode: "system", setupYes: true, json: true },
+    {
+      platform: "linux",
+      uid: 1000,
+      env,
+      stateDir,
+      anchorPaths: [],
+      existsFn: (p) => p === "/usr/local/share/ca-certificates" || p === "/etc/debian_version",
+      commandExistsFn: (bin) => bin === "update-ca-certificates",
+      spawnFn: (bin, args) => {
+        linuxCalls.push([bin, ...args]);
+        if (bin === "openssl") return { status: 0, stdout: "OpenSSL 3.0.0\n", stderr: "" };
+        return { status: 1, stdout: "", stderr: "" };
+      },
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: () => {},
+    },
+  );
+  assert.equal(linuxSysNonRoot.exitCode, 0);
+  assert.equal(linuxSysNonRoot.result.action, "system-instructions");
+  assert.equal(linuxCalls.some((c) => c[0] === "sudo" || c[0] === "update-ca-certificates"), false);
+  assert.ok(linuxSysNonRoot.result.nextSteps.some((s) => s.includes("sudo update-ca-certificates")));
+
+  // 6. Interactive TTY menu: choosing 1 updates shell rc; null (Ctrl+C / Ctrl+D) cancels cleanly
+  out = "";
+  const ttyCancel = await runSetup(
+    { json: false },
+    {
+      platform: "linux",
+      env,
+      stateDir,
+      anchorPaths: [],
+      isTTY: true,
+      promptFn: async () => null,
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: () => {},
+    },
+  );
+  assert.equal(ttyCancel.exitCode, 0);
+  assert.equal(ttyCancel.result.action, "cancelled");
+  assert.match(out, /\[1\] Shell profile/);
+  assert.match(out, /\[2\] OS trust store/);
+  assert.match(out, /\[3\] Print commands only/);
+  assert.match(out, /Cancelled/);
+
+  out = "";
+  const ttyShell = await runSetup(
+    { json: false },
+    {
+      platform: "linux",
+      env,
+      stateDir,
+      anchorPaths: [],
+      isTTY: true,
+      promptFn: async () => "1",
+      writeOut: (s) => {
+        out += s;
+      },
+      writeErr: () => {},
+    },
+  );
+  assert.equal(ttyShell.exitCode, 0);
+  assert.equal(ttyShell.result.action, "shell");
+  assert.match(readFileSync(join(tmpHome, ".zshrc"), "utf8"), /NODE_EXTRA_CA_CERTS=/);
+});
+
+test("OS trust detection (Linux anchors + macOS security verify-cert) and health snapshot expose caTrustedInEnv & caTrustedInOs", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-os-trust-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const otherDir = join(tmpDir, "other");
+  mkdirSync(otherDir, { recursive: true });
+  const otherPki = createTestPki(otherDir);
+
+  // 1. Linux anchor comparison (normalized PEM / SHA-256 fingerprint, including CRLF & bundle)
+  const missingAnchor = join(tmpDir, "missing.crt");
+  const wrongAnchor = join(tmpDir, "wrong.crt");
+  const matchingAnchor = join(tmpDir, "personal-pin.crt");
+  writeFileSync(wrongAnchor, otherPki.caPem, "utf8");
+
+  assert.equal(
+    isCaTrustedInOs(pki.caCertPath, { platform: "linux", anchorPaths: [missingAnchor, wrongAnchor] }),
+    false,
+  );
+
+  // Match even with CRLF line endings and extra bundled cert
+  const crlfBundled = `${otherPki.caPem}\n${pki.caPem.replace(/\n/g, "\r\n")}`;
+  writeFileSync(matchingAnchor, crlfBundled, "utf8");
+  assert.equal(
+    isCaTrustedInOs(pki.caCertPath, { platform: "linux", anchorPaths: [missingAnchor, matchingAnchor] }),
+    true,
+  );
+
+  // 2. macOS `security verify-cert -c <caCertPath>` with timeout 3000ms
+  const verifyCalls = [];
+  assert.equal(
+    isCaTrustedInOs(pki.caCertPath, {
+      platform: "darwin",
+      spawnFn: (bin, args, opts) => {
+        verifyCalls.push({ bin, args, opts });
+        return { status: 0, stdout: "", stderr: "" };
+      },
+    }),
+    true,
+  );
+  assert.deepEqual(verifyCalls[0]?.args, ["verify-cert", "-c", pki.caCertPath]);
+  assert.equal(verifyCalls[0]?.opts?.timeout, 3000);
+  assert.equal(
+    isCaTrustedInOs(pki.caCertPath, {
+      platform: "darwin",
+      spawnFn: () => ({ status: 1, stdout: "", stderr: "not trusted" }),
+    }),
+    false,
+  );
+
+  // 3. Health snapshot exposes caTrusted, caTrustedInEnv, and caTrustedInOs
+  const server = await createPinServer(
+    { account: "default", port: 0, pinArtifacts: true, pinRc: true },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      credsPath: join(tmpDir, "missing-creds.json"),
+      logFile: join(tmpDir, "daemon.log"),
+      configFile: null,
+      env: {},
+      platform: "linux",
+      caAnchorPaths: [matchingAnchor],
+    },
+  );
+  t.after(() => server.close());
+
+  const healthRes = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+  assert.equal(healthRes.statusCode, 200);
+  assert.equal(healthRes.json.caTrustedInEnv, false);
+  assert.equal(healthRes.json.caTrustedInOs, true);
+  assert.equal(healthRes.json.caTrusted, true);
+  assert.equal(isCaTrustedInEnv(pki.caCertPath, { NODE_EXTRA_CA_CERTS: pki.caCertPath }), true);
 });
