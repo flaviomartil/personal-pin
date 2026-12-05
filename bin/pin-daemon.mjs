@@ -1931,7 +1931,12 @@ function connectDirectTcp(targetHost, targetPort, opts = {}) {
         onAbort();
         return;
       }
-      direct = net.connect({ host: connectHost, port: targetPort, ...(family ? { family } : {}) });
+      direct = net.connect({
+        host: connectHost,
+        port: targetPort,
+        noDelay: true,
+        ...(family ? { family } : {}),
+      });
       direct.setTimeout(CONNECT_TIMEOUT_MS);
       direct.once("connect", () => {
         if (settled) {
@@ -1940,6 +1945,7 @@ function connectDirectTcp(targetHost, targetPort, opts = {}) {
         }
         settled = true;
         cleanupAbort();
+        direct.setNoDelay(true);
         direct.setTimeout(0);
         resolveConn({ socket: direct, via: "direct" });
       });
@@ -1984,7 +1990,7 @@ function connectUpstreamTunnel(
       return;
     }
 
-    const proxySock = net.connect(upstreamProxyPort, "127.0.0.1");
+    const proxySock = net.connect({ port: upstreamProxyPort, host: "127.0.0.1", noDelay: true });
     proxySock.setTimeout(CONNECT_TIMEOUT_MS);
     let settled = false;
     let handedOff = false;
@@ -2021,6 +2027,7 @@ function connectUpstreamTunnel(
     proxySock.once("timeout", () => failOrFallback(new Error("upstream_proxy_timeout")));
     proxySock.once("close", () => failOrFallback(new Error("upstream_proxy_closed")));
     proxySock.once("connect", () => {
+      proxySock.setNoDelay(true);
       const hostFmt = net.isIPv6(targetHost) ? `[${targetHost}]` : targetHost;
       proxySock.write(
         `CONNECT ${hostFmt}:${targetPort} HTTP/1.1\r\nHost: ${hostFmt}:${targetPort}\r\n\r\n`,
@@ -2101,6 +2108,7 @@ function connectUpstreamTlsSocket(connectSpec, servername, caList, abortSignal =
         }
         tlsSettled = true;
         if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+        tlsSock.setNoDelay?.(true);
         tlsSock.setTimeout(0);
         tlsSock.removeListener("error", fail);
         tlsSock.removeListener("timeout", onTimeout);
@@ -2522,15 +2530,53 @@ export async function createPinServer(cfg, deps = {}) {
   const activeSockets = new Set();
   const tunnelTargets = new WeakMap();
   function trackSocket(sock) {
-    activeSockets.add(sock);
-    sock.once("close", () => activeSockets.delete(sock));
+    sock.setNoDelay?.(true);
+    if (!activeSockets.has(sock)) {
+      activeSockets.add(sock);
+      sock.once("close", () => activeSockets.delete(sock));
+    }
   }
 
-  function buildHealthSnapshot() {
-    const activeStore = getAuthStore(liveCfg.account);
-    const disk = activeStore.readDiskAuth(liveCfg.account);
-    const cached = activeStore.getCachedSnapshot();
-    const caTrustedInEnv = isCaTrustedInEnv(caCertPath, deps.env || process.env);
+  const nowFn = typeof deps.nowFn === "function" ? deps.nowFn : Date.now;
+  const caTrustCacheTtlMs =
+    typeof deps.caTrustCacheTtlMs === "number" && Number.isFinite(deps.caTrustCacheTtlMs) && deps.caTrustCacheTtlMs >= 0
+      ? deps.caTrustCacheTtlMs
+      : 15_000;
+  let caTrustCache = null;
+
+  function statKeyForPath(filePath) {
+    if (!filePath) return "unset";
+    try {
+      const st = statSync(filePath);
+      return `${st.mtimeMs}:${st.size}`;
+    } catch {
+      return "missing";
+    }
+  }
+
+  function getCachedCaTrust() {
+    const env = deps.env || process.env;
+    const extraCa = typeof env.NODE_EXTRA_CA_CERTS === "string" ? env.NODE_EXTRA_CA_CERTS : "";
+    const sslCertFile = typeof env.SSL_CERT_FILE === "string" ? env.SSL_CERT_FILE : "";
+    const cacheKey = JSON.stringify([
+      caCertPath,
+      statKeyForPath(caCertPath),
+      extraCa,
+      statKeyForPath(extraCa),
+      sslCertFile,
+      statKeyForPath(sslCertFile),
+    ]);
+    const now = nowFn();
+    if (
+      caTrustCache &&
+      caTrustCache.key === cacheKey &&
+      now >= caTrustCache.cachedAt &&
+      now - caTrustCache.cachedAt < caTrustCacheTtlMs
+    ) {
+      return caTrustCache.value;
+    }
+
+    const caTrustedInEnv = isCaTrustedInEnv(caCertPath, env);
     const caTrustedInOs =
       typeof deps.isCaTrustedInOsFn === "function"
         ? Boolean(deps.isCaTrustedInOsFn(caCertPath))
@@ -2539,7 +2585,20 @@ export async function createPinServer(cfg, deps = {}) {
             spawnFn: deps.spawnFn,
             anchorPaths: deps.caAnchorPaths,
           });
-    const caTrusted = caTrustedInEnv || caTrustedInOs;
+    const value = {
+      caTrustedInEnv,
+      caTrustedInOs,
+      caTrusted: caTrustedInEnv || caTrustedInOs,
+    };
+    caTrustCache = { key: cacheKey, cachedAt: now, value };
+    return value;
+  }
+
+  function buildHealthSnapshot() {
+    const activeStore = getAuthStore(liveCfg.account);
+    const disk = activeStore.readDiskAuth(liveCfg.account);
+    const cached = activeStore.getCachedSnapshot();
+    const { caTrustedInEnv, caTrustedInOs, caTrusted } = getCachedCaTrust();
     return {
       ok: true,
       pid: process.pid,
@@ -2593,6 +2652,7 @@ export async function createPinServer(cfg, deps = {}) {
   const mitmHttpsServer = https.createServer(
     {
       allowHalfOpen: true,
+      noDelay: true,
       key: apiLeaf.key,
       cert: apiLeaf.cert,
       SNICallback(servername, cb) {
@@ -3162,6 +3222,8 @@ export async function createPinServer(cfg, deps = {}) {
 
   mitmHttpsServer.on("secureConnection", (tlsSock) => {
     trackSocket(tlsSock);
+    tlsSock.setNoDelay?.(true);
+    tlsSock._parent?.setNoDelay?.(true);
     tlsSock.on("error", () => {});
     const parent = tlsSock._parent;
     if (parent && tunnelTargets.has(parent)) {
@@ -3295,7 +3357,7 @@ export async function createPinServer(cfg, deps = {}) {
     }
   });
 
-  const proxyServer = http.createServer(async (req, res) => {
+  const proxyServer = http.createServer({ noDelay: true }, async (req, res) => {
     try {
       const cleanUrl = String(req.url || "/").split("?")[0];
       if (cleanUrl === "/__personal_pin_health" || cleanUrl === "/__personal_pin_config") {
@@ -3452,6 +3514,7 @@ export async function createPinServer(cfg, deps = {}) {
 
   proxyServer.on("connect", (req, clientSocket, head) => {
     trackSocket(clientSocket);
+    clientSocket.setNoDelay?.(true);
     let clientClosed = false;
     clientSocket.once("close", () => {
       clientClosed = true;

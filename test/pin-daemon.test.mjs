@@ -3489,3 +3489,184 @@ test("OS trust detection (Linux anchors + macOS security verify-cert) and health
   assert.equal(healthRes.json.caTrusted, true);
   assert.equal(isCaTrustedInEnv(pki.caCertPath, { NODE_EXTRA_CA_CERTS: pki.caCertPath }), true);
 });
+
+test("performance: 10 sequential streaming POST /v1/messages requests complete without Nagle stalls", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-nodelay-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const credsPath = join(tmpDir, ".credentials.json");
+  writeCredsAtomic(credsPath, { accessToken: "ptok-1", refreshToken: "rtok-1", expiresAt: Date.now() + 3600_000 });
+
+  const upstreamServer = https.createServer(
+    { key: pki.serverKey, cert: pki.serverCert, noDelay: true },
+    (req, res) => {
+      const chunks = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        if (req.url === "/v1/messages" && req.method === "POST") {
+          res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+          res.flushHeaders?.();
+          res.write('event: message_start\ndata: {"ok":true}\n\n');
+          setImmediate(() => {
+            res.write('event: content_block_delta\ndata: {"delta":"fast"}\n\n');
+            setImmediate(() => res.end("event: message_stop\ndata: {}\n\n"));
+          });
+          return;
+        }
+        res.writeHead(404);
+        res.end("not_found");
+      });
+    },
+  );
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+  t.after(() => {
+    upstreamServer.closeAllConnections?.();
+    return new Promise((resolve) => upstreamServer.close(resolve));
+  });
+
+  const server = await createPinServer(
+    { account: "default", port: 0, artifactMode: "all-to-one", pinRc: true, upstreamDirect: true },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  const kaAgent = new https.Agent({ keepAlive: true, maxSockets: 1 });
+  t.after(() => kaAgent.destroy());
+  kaAgent.createConnection = (_opts, cb) => {
+    openProxyTlsTunnel(server.port, "api.anthropic.com", pki.caPem).then(
+      (tlsSock) => {
+        tlsSock.setNoDelay?.(true);
+        tlsSock._parent?.setNoDelay?.(true);
+        cb(null, tlsSock);
+      },
+      (err) => cb(err),
+    );
+  };
+
+  const sessionAuth = ["Bearer", "sess", "stream"].join("-");
+  const sendStreamingMsg = (idx) =>
+    new Promise((resolve, reject) => {
+      const req = https.request(
+        {
+          hostname: "api.anthropic.com",
+          port: 443,
+          path: "/v1/messages",
+          method: "POST",
+          agent: kaAgent,
+          headers: {
+            Host: "api.anthropic.com",
+            "Content-Type": "application/json",
+            Accept: "text/event-stream",
+            Authorization: sessionAuth,
+          },
+        },
+        (res) => {
+          const out = [];
+          res.on("data", (c) => out.push(c));
+          res.on("end", () =>
+            resolve({
+              statusCode: res.statusCode,
+              body: Buffer.concat(out).toString("utf8"),
+            }),
+          );
+        },
+      );
+      req.on("error", reject);
+      req.write(`{"model":"claude","stream":true,"idx":${idx},`);
+      setImmediate(() => req.end('"max_tokens":1}'));
+    });
+
+  const startedAt = performance.now();
+  for (let i = 0; i < 10; i++) {
+    const resp = await sendStreamingMsg(i);
+    assert.equal(resp.statusCode, 200);
+    assert.match(resp.body, /content_block_delta/);
+    assert.match(resp.body, /message_stop/);
+  }
+  const elapsedMs = performance.now() - startedAt;
+  assert.ok(elapsedMs < 250, `Expected 10 sequential streaming requests < 250ms, got ${elapsedMs.toFixed(2)}ms`);
+});
+
+test("health snapshot caches CA trust checks within TTL and invalidates on TTL expiry or env/file changes", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-health-cache-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const envBundlePath = join(tmpDir, "env-ca-bundle.pem");
+  writeFileSync(envBundlePath, "", "utf8");
+
+  const envState = {};
+  let osCalls = 0;
+  let osTrusted = false;
+
+  const server = await createPinServer(
+    { account: "default", port: 0, pinArtifacts: true, pinRc: true },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      credsPath: join(tmpDir, "missing-creds.json"),
+      logFile: join(tmpDir, "daemon.log"),
+      configFile: null,
+      env: envState,
+      caTrustCacheTtlMs: 80,
+      isCaTrustedInOsFn: () => {
+        osCalls += 1;
+        return osTrusted;
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  // 1. Multiple rapid health requests within TTL invoke isCaTrustedInOsFn once.
+  for (let i = 0; i < 4; i++) {
+    const res = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+    assert.equal(res.statusCode, 200);
+    assert.equal(res.json.caTrustedInEnv, false);
+    assert.equal(res.json.caTrustedInOs, false);
+    assert.equal(res.json.caTrusted, false);
+  }
+  assert.equal(osCalls, 1);
+
+  // 2. Changing env.NODE_EXTRA_CA_CERTS invalidates the cache key immediately before TTL expiry.
+  envState.NODE_EXTRA_CA_CERTS = envBundlePath;
+  const withEmptyBundle = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+  assert.equal(withEmptyBundle.statusCode, 200);
+  assert.equal(withEmptyBundle.json.caTrustedInEnv, false);
+  assert.equal(osCalls, 2);
+
+  // 3. Updating the file referenced by NODE_EXTRA_CA_CERTS changes stat (mtime/size) and invalidates immediately.
+  writeFileSync(envBundlePath, pki.caPem, "utf8");
+  const withTrustedBundle = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+  assert.equal(withTrustedBundle.statusCode, 200);
+  assert.equal(withTrustedBundle.json.caTrustedInEnv, true);
+  assert.equal(withTrustedBundle.json.caTrusted, true);
+  assert.equal(osCalls, 3);
+
+  // 4. Flipping OS trust state remains cached until TTL expires, then re-evaluates.
+  osTrusted = true;
+  const stillCached = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+  assert.equal(stillCached.statusCode, 200);
+  assert.equal(stillCached.json.caTrustedInOs, false);
+  assert.equal(osCalls, 3);
+
+  await new Promise((r) => setTimeout(r, 110));
+  const afterTtl = await localHttpJson(server.port, "GET", "/__personal_pin_health", null, {}, server.controlToken);
+  assert.equal(afterTtl.statusCode, 200);
+  assert.equal(afterTtl.json.caTrustedInOs, true);
+  assert.equal(afterTtl.json.caTrusted, true);
+  assert.equal(osCalls, 4);
+});
