@@ -6,10 +6,10 @@
   "plugins": [
     {
       "name": "personal-pin",
-      "description": "Pins Artifacts (/artifacts, Claude_Docs) and Remote Control (/rc, rc) to a configured Claude account while keeping inference (/v1/messages) on the active session account.",
+      "description": "Claude Code mod that pins Artifacts (/artifacts, Claude_Docs) and Remote Control (/rc, rc) to a configured Claude account while keeping inference (/v1/messages) on the active session account.",
       "source": "./",
       "version": "0.2.0"
     }
   ],
-  "description": "Selective proxy plugin for Claude Code that pins Artifacts and Remote Control (/rc) to a dedicated account across multi-account sessions."
+  "description": "Claude Code mod and selective proxy that pins Artifacts and Remote Control (/rc) to a dedicated account across multi-account sessions."
 }

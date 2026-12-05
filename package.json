@@ -2,7 +2,7 @@
   "name": "personal-pin",
   "version": "0.2.0",
   "private": true,
-  "description": "Claude Code plugin and selective MITM proxy that pins Artifacts and Remote Control (/rc) to a configured account while keeping inference (/v1/messages) on the active session account.",
+  "description": "Claude Code mod and selective MITM proxy that pins Artifacts and Remote Control (/rc) to a configured account while keeping inference (/v1/messages) on the active session account.",
   "license": "MIT",
   "author": "Flavio Martil",
   "repository": {
@@ -15,6 +15,8 @@
   },
   "keywords": [
     "claude-code",
+    "claude-code-mod",
+    "mod",
     "claude-code-plugin",
     "artifacts",
     "remote-control",

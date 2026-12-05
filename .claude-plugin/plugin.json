@@ -2,13 +2,15 @@
   "name": "personal-pin",
   "version": "0.2.0",
   "license": "MIT",
-  "description": "Pins Artifacts (/artifacts, Claude_Docs) and Remote Control (/rc, rc) to a configured Claude account while keeping inference (/v1/messages) on the active session account (Linux and macOS).",
+  "description": "Claude Code mod that pins Artifacts (/artifacts, Claude_Docs) and Remote Control (/rc, rc) to a configured Claude account while keeping inference (/v1/messages) on the active session account (Linux and macOS).",
   "author": {
     "name": "Flavio Martil"
   },
   "repository": "https://github.com/flaviomartil/personal-pin",
   "keywords": [
     "claude-code",
+    "claude-code-mod",
+    "mod",
     "artifacts",
     "remote-control",
     "proxy",

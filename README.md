@@ -2,11 +2,11 @@
 
 Use Claude Code with a work or client account while keeping all your Artifacts (`/artifacts`, `Claude_Docs`) and Remote Control (`/rc`, `rc`) consolidated on your personal Claude account — without burning personal usage limits or causing thinking-signature mismatches between accounts.
 
-`personal-pin` runs a selective local MITM proxy (`127.0.0.1:43118`) and Claude Code hook module: inference (`POST /v1/messages`) stays untouched on the active session account, while Artifact and Remote Control routes are pinned to your configured `targetAccount`.
+`personal-pin` is a **[Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview)** (packaged as a plugin with an in-process hooks module `hooks/hooks.json`) paired with a selective local MITM proxy (`127.0.0.1:43118`): inference (`POST /v1/messages`) stays untouched on the active session account, while Artifact and Remote Control routes are pinned to your configured `targetAccount`.
 
 ## Quick Start
 
-1. **Install the plugin** (inside Claude Code `>= 2.1.275`, or load from a local clone):
+1. **Install the mod** (inside Claude Code `>= 2.1.275`, or load from a local clone):
    ```bash
    # Inside Claude Code:
    /plugin install personal-pin --marketplace flaviomartil/personal-pin
@@ -73,7 +73,7 @@ Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/persona
 | **Linux** | ✅ Supported | Reads `.credentials.json` + XDG state (`~/.local/state/personal-pin`); trusts the local CA via `NODE_EXTRA_CA_CERTS`, `trust anchor` (Arch/Fedora/RHEL), or `update-ca-certificates` (Debian/Ubuntu). |
 | **macOS** | ✅ Supported | Keychain auto-read/refresh (`"Claude Code-credentials"`) works for the `default` account; named `CLAUDE_CONFIG_DIR` accounts on macOS require `.credentials.json` or pinning `default`. Trusts CA via `NODE_EXTRA_CA_CERTS` or `~/Library/Keychains/login.keychain-db`. |
 | **Windows** | ❌ Not supported | Fails cleanly on `win32` (`setup` reports unsupported platform). |
-| **Runtime** | Required | **Node.js `>= 22.21.0`** (`NODE_USE_ENV_PROXY=1`), **`openssl`** on `PATH`, and **Claude Code CLI `>= 2.1.293`** (local CLI plugin only; `claude.ai` web catalog disallows `bin/`). |
+| **Runtime** | Required | **Node.js `>= 22.21.0`** (`NODE_USE_ENV_PROXY=1`), **`openssl`** on `PATH`, and **Claude Code CLI `>= 2.1.293`** (local CLI mod only; `claude.ai` web catalog disallows `bin/`). |
 
 ## Technical Reference
 
@@ -233,7 +233,7 @@ Manual OS trust store commands:
 </details>
 
 <details>
-<summary>Plugin configuration (<code>userConfig</code>)</summary>
+<summary>Mod configuration (<code>userConfig</code>)</summary>
 
 Configure in Claude Code (`/config` or `settings.json` under `pluginConfigs["personal-pin"]`):
 
@@ -330,7 +330,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 </details>
 
 <details>
-<summary>Project structure, plugin validation & testing</summary>
+<summary>Project structure, mod validation & testing</summary>
 
 ```text
 personal-pin/
@@ -340,7 +340,7 @@ personal-pin/
 ├── bin/
 │   └── pin-daemon.mjs        # Selective MITM proxy daemon and CLI
 ├── hooks/
-│   ├── hooks.json            # Plugin hook module entrypoint
+│   ├── hooks.json            # In-process hooks module entrypoint
 │   └── register.ts           # session.start, prompt.submit, and /personal-pin hooks
 ├── test/
 │   └── pin-daemon.test.mjs   # Automated test suite
@@ -350,13 +350,13 @@ personal-pin/
 └── tsconfig.json
 ```
 
-Validate the plugin manifest and hook module:
+Validate the plugin manifest and hooks module:
 
 ```bash
 claude plugin validate .
 ```
 
-> **Note**: `claude plugin validate` prints informational warnings that `claude.ai` catalog submissions disallow `bin/` and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally as a local CLI plugin.
+> **Note**: `claude plugin validate` prints informational warnings that `claude.ai` catalog submissions disallow `bin/` and expect a PNG/JPEG `icon`. Claude Code CLI loads `bin/pin-daemon.mjs` normally as a local CLI mod.
 
 Run the automated test suite (`Node.js >= 22.21.0`):
 
