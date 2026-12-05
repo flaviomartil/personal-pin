@@ -74,7 +74,11 @@ Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/persona
 
 > **How to tell it's working**
 > 1. **Live status line under the prompt:** Look directly below the Claude Code prompt for `personal-pin: <account> · all-to-one` (updates live when you switch modes with `/personal-pin <mode>`, appends `· llm:<host>` when an optional custom inference endpoint is active or `· llm:!key` if its API key failed to load, and shows `personal-pin: setup needed (/personal-pin setup)` before the local CA is trusted).
-> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `inference_custom`, `artifacts`, `artifacts_blocked`, and `rc` request counters.
+> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `inference_custom`, `artifacts`, `artifacts_blocked`, and `rc` request counters, CA trust state, and pinned account details.
+
+![Live personal-pin status line and /personal-pin status output inside Claude Code](docs/images/claude-status-line.png)
+
+*Example isolated session: `/personal-pin status` confirms the active loopback proxy, pinned account, CA trust state, and route counters; `/personal-pin read-only` switches enforcement live and updates the status line below the prompt immediately.*
 
 ## Optional: Custom Inference Endpoint (Keep `/rc` with Kimi, GLM, LiteLLM, etc.)
 
@@ -89,7 +93,7 @@ Claude Code hides Remote Control (`/rc`) whenever `ANTHROPIC_BASE_URL`, `ANTHROP
    ```bash
    unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
    ```
-   *(If any of these are set alongside custom inference, `personal-pin` warns you on session start.)*
+   *(If any of these are set alongside custom inference, `personal-pin` warns you on session start. When using proxy environment variables manually in shells, keep loopback bypass enabled with `NO_PROXY=localhost,127.0.0.1,::1`.)*
 
 2. **Supply your API key outside `settings.json`** using either an environment variable or a `0600` key file:
    ```bash
@@ -97,11 +101,11 @@ Claude Code hides Remote Control (`/rc`) whenever `ANTHROPIC_BASE_URL`, `ANTHROP
    export PERSONAL_PIN_INFERENCE_API_KEY="<your-api-key>"
 
    # Option B: Dedicated 0600 key file (non-symlink, owner-readable only)
-   chmod 600 ~/.config/personal-pin/inference.key
+   install -m 600 /dev/null ~/.config/personal-pin/inference.key
    ```
    > **Security Warning:** **NEVER** store raw API keys in `settings.json` (`pluginConfigs`), `config.json`, or CLI flags. Only put the env var *name* (`inferenceApiKeyEnv`) or the `0600` file *path* (`inferenceApiKeyFile`) in config.
 
-3. **Enable `inferenceUrl` in `userConfig`** (`/config` or `settings.json` under `pluginConfigs["personal-pin"]`):
+3. **Enable `inferenceUrl` and optional `inferenceModel` in `userConfig`** (`/config` or `settings.json` under `pluginConfigs["personal-pin@personal-pin"].options`, or via `PERSONAL_PIN_INFERENCE_*` env vars), then start a new session or run `/personal-pin restart`:
    ```json
    {
      "inferenceUrl": "https://api.kimi.com/coding",
@@ -114,22 +118,35 @@ Claude Code hides Remote Control (`/rc`) whenever `ANTHROPIC_BASE_URL`, `ANTHROP
    - `inferenceAuthHeader` supports `"x-api-key"` *(default)* or `"bearer"`.
    - Local loopback HTTP endpoints (such as `http://127.0.0.1:4000` for LiteLLM or `llama-server`) are allowed without an API key when no key env/file is configured; non-loopback endpoints require `https://` and a valid key.
 
+![Custom inference reply routed to a custom endpoint while /rc remains available in Claude Code](docs/images/custom-inference-with-rc.png)
+
+*Custom inference active in Claude Code: `POST /v1/messages` routes to the configured endpoint (`· llm:127.0.0.1:43999 (kimi-for-coding)` in the status bar) with OAuth headers stripped, while `/remote-control` (`/rc`) stays visible and pinned on your Anthropic account.*
+
 ### Showing Custom Models in Claude Code's `/model` Picker
 
 - **Automatic single-model entry:** When custom inference is active with an unambiguous default model (a single `inferenceModel` without `=`, or a `default=...` entry in a tier map), `hooks/register.ts` sets `ANTHROPIC_CUSTOM_MODEL_OPTION`, `ANTHROPIC_CUSTOM_MODEL_OPTION_NAME`, and `ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION` for the session (only when `ANTHROPIC_CUSTOM_MODEL_OPTION` is unset) so the custom model appears directly in `/model`. When custom inference is OFF, these variables are left untouched.
-- **Multi-model discovery & `/model` sync:** Use `personal-pin models` (or `/personal-pin models` in chat) to query `GET <inferenceUrl>/v1/models` and populate `modelPicker` in `~/.claude/settings.json` (with a `0600` timestamped backup before every write):
+- **Multi-model discovery & `/model` sync:** Use `personal-pin models` (or `/personal-pin models` in chat) to query `GET <inferenceUrl>/v1/models` and populate `modelPicker` in `~/.claude/settings.json` (always writing a `0600` timestamped `.bak-*` backup before every change):
   ```bash
   # Discover available models from the configured custom endpoint
   node ./bin/pin-daemon.mjs models
 
   # Add discovered models (or an explicit --models csv) to ~/.claude/settings.json modelPicker
   node ./bin/pin-daemon.mjs models --sync                     # behavesAs defaults to claude-sonnet-4-6
-  node ./bin/pin-daemon.mjs models --sync --replace           # optionally replace built-in Anthropic options
+  node ./bin/pin-daemon.mjs models --sync --behaves-as claude-opus-4-6
+  node ./bin/pin-daemon.mjs models --sync --replace           # set replaceBuiltInOptions=true (hide built-ins)
 
-  # Remove [personal-pin]-managed modelPicker entries cleanly
+  # Remove only [personal-pin]-managed modelPicker entries cleanly
   node ./bin/pin-daemon.mjs models --clear
   ```
-- **Model ID passthrough vs. tier mapping:** When `inferenceUrl` is enabled, `GET /v1/models*` routes to your custom endpoint and non-Claude model IDs selected via `/model` (for example `kimi-k2-thinking` or `glm-4.7`) pass through unchanged, while Claude Code's built-in `claude-*` / Haiku / Sonnet subagent calls map automatically according to `inferenceModel`.
+  - **`--behaves-as <model>`** sets the Anthropic capability profile (`claude-sonnet-4-6` by default) so Claude Code knows which thinking/effort UI features to expose for synced entries.
+  - **`--replace`** sets `modelPicker.replaceBuiltInOptions = true` when you want `/model` to list only your custom options; omit it to keep built-in Claude models alongside custom ones.
+  - **`--clear`** strips only `[personal-pin]`-tagged entries, preserving any manual `modelPicker.options` you added yourself (and removes `modelPicker` entirely if none remain).
+
+![Discovering custom models and syncing them into settings.json modelPicker](docs/images/models-sync-cli.png)
+
+- **Model ID passthrough vs. tier mapping:** When `inferenceUrl` is enabled, `GET /v1/models*` routes to your custom endpoint. Non-Claude model IDs selected via `/model` (for example `kimi-k2-thinking`, `glm-4.7`, or `deepseek-reasoner`) pass through unchanged, while Claude Code's built-in `claude-*` / Haiku / Sonnet subagent calls map automatically according to `inferenceModel`.
+
+![Custom models listed alongside built-in Claude models in the /model picker](docs/images/claude-model-picker.png)
 
 ### Secret Isolation & Fail-Closed Guarantees
 
@@ -455,6 +472,8 @@ personal-pin/
 │   └── plugin.json           # Plugin manifest, network.hosts, and userConfig
 ├── bin/
 │   └── pin-daemon.mjs        # Selective MITM proxy daemon and CLI
+├── docs/
+│   └── images/               # Screenshots embedded in README.md
 ├── hooks/
 │   ├── hooks.json            # In-process hooks module entrypoint
 │   └── register.ts           # session.start, prompt.submit, and /personal-pin hooks
