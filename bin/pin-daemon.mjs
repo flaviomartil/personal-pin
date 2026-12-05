@@ -397,18 +397,19 @@ export function parseInferenceEndpoint(raw, { proxyPort, allowPrivate = false } 
   }
 
   const boundProxyPort = Number(proxyPort);
-  if (isLoopback && Number.isInteger(boundProxyPort) && boundProxyPort > 0 && port === boundProxyPort) {
+  const ipClass = net.isIP(bareHost) ? classifyIpAddress(bareHost) : null;
+  if ((isLoopback || ipClass === "loopback") && Number.isInteger(boundProxyPort) && boundProxyPort > 0 && port === boundProxyPort) {
     throw new Error(`Invalid inference URL: cannot point to the personal-pin proxy port (${boundProxyPort}).`);
   }
 
-  if (net.isIP(bareHost)) {
-    const ipClass = classifyIpAddress(bareHost);
+  if (ipClass !== null) {
     if (
       ipClass === "link_local" ||
       ipClass === "unspecified" ||
       ipClass === "multicast" ||
       ipClass === "reserved" ||
-      ipClass === "invalid"
+      ipClass === "invalid" ||
+      (ipClass === "loopback" && !isLoopback)
     ) {
       throw new Error(`Invalid inference URL host "${sanitizeText(bareHost, 64)}": blocked IP range.`);
     }
@@ -1045,7 +1046,19 @@ export function readMacOsKeychainCreds(serviceName = KEYCHAIN_SERVICE, spawnFn =
     if (res.error || res.status !== 0 || !res.stdout) return null;
     const rawStr = res.stdout.trim();
     if (!rawStr) return null;
-    const parsed = JSON.parse(rawStr);
+    let parsed = null;
+    try {
+      parsed = JSON.parse(rawStr);
+    } catch {
+      if (rawStr.length % 2 === 0 && /^[0-9a-f]+$/i.test(rawStr)) {
+        const decoded = Buffer.from(rawStr, "hex").toString("utf8");
+        parsed = JSON.parse(decoded);
+        if (parsed && typeof parsed === "object") {
+          return { rawStr: decoded, parsed };
+        }
+      }
+      return null;
+    }
     if (!parsed || typeof parsed !== "object") return null;
     return { rawStr, parsed };
   } catch {
@@ -1053,7 +1066,7 @@ export function readMacOsKeychainCreds(serviceName = KEYCHAIN_SERVICE, spawnFn =
   }
 }
 
-/** Update macOS Keychain OAuth credentials after a token refresh. */
+/** Update macOS Keychain OAuth credentials via `security -i` stdin so tokens never appear in argv. */
 export function writeMacOsKeychainCreds(payloadObj, serviceName = KEYCHAIN_SERVICE, spawnFn = spawnSync) {
   try {
     let accountAttr = process.env.USER || "claude";
@@ -1065,12 +1078,28 @@ export function writeMacOsKeychainCreds(payloadObj, serviceName = KEYCHAIN_SERVI
       const match = meta.stdout.match(/"acct"<blob>="([^"]+)"/);
       if (match?.[1]) accountAttr = match[1];
     }
-    const serialized = JSON.stringify(payloadObj);
-    const upd = spawnFn(
-      "security",
-      ["add-generic-password", "-U", "-a", accountAttr, "-s", serviceName, "-w", serialized],
-      { encoding: "utf8", timeout: 3000 },
+    if (
+      typeof accountAttr !== "string" ||
+      typeof serviceName !== "string" ||
+      !accountAttr ||
+      !serviceName ||
+      /[\x00-\x1f\x7f"\\]/.test(accountAttr) ||
+      /[\x00-\x1f\x7f"\\]/.test(serviceName)
+    ) {
+      return false;
+    }
+    // Encode as printable single-line ASCII JSON so `security find-generic-password -w` always prints raw JSON.
+    const serialized = JSON.stringify(payloadObj).replace(
+      /[\u007f-\uffff]/g,
+      (ch) => `\\u${ch.charCodeAt(0).toString(16).padStart(4, "0")}`,
     );
+    const hexSecret = Buffer.from(serialized, "utf8").toString("hex");
+    const cmdLine = `add-generic-password -U -a "${accountAttr}" -s "${serviceName}" -X ${hexSecret}\n`;
+    const upd = spawnFn("security", ["-i"], {
+      encoding: "utf8",
+      timeout: 3000,
+      input: cmdLine,
+    });
     return !upd.error && upd.status === 0;
   } catch {
     return false;
@@ -1306,6 +1335,8 @@ export function ensureLocalCa(
   const tmpKey = join(certDir, `ca.key.${suffix}.tmp`);
   const tmpCert = join(certDir, `ca.pem.${suffix}.tmp`);
   try {
+    writeFileSync(tmpKey, "", { mode: 0o600, flag: "wx" });
+    chmodSync(tmpKey, 0o600);
     runOpenssl(
       [
         "req",
@@ -1384,6 +1415,8 @@ export function ensureLeafCertForHost(
   const srlPath = join(certDir, `${safe}.${suffix}.srl`);
 
   try {
+    writeFileSync(tmpKey, "", { mode: 0o600, flag: "wx" });
+    chmodSync(tmpKey, 0o600);
     writeFileSync(
       extPath,
       [
@@ -1630,15 +1663,16 @@ export function createAuthStore(opts = {}) {
       ? `keychain:${createHash("sha256").update(keychainRawStr).digest("hex")}`
       : statKeyFromStat(st);
 
+    const safeCredString = (v) => (typeof v === "string" && !/[\x00-\x1f\x7f]/.test(v) ? v : "");
     return {
       credsPath: cPath,
       statKey: `${baseStatKey}|${cjStat}`,
       mtimeMs: st ? st.mtimeMs : 0,
       size: st ? st.size : keychainRawStr.length,
-      accessToken: typeof oauth.accessToken === "string" ? oauth.accessToken : "",
-      refreshToken: typeof oauth.refreshToken === "string" ? oauth.refreshToken : "",
+      accessToken: safeCredString(oauth.accessToken),
+      refreshToken: safeCredString(oauth.refreshToken),
       expiresAt: Number(oauth.expiresAt || 0),
-      organizationUuid,
+      organizationUuid: safeCredString(organizationUuid),
       wrapped,
       raw,
       fromKeychain,
@@ -2415,13 +2449,25 @@ function sanitizeReplayHeaders(headers, bodyLen) {
 }
 
 function serializeUpgradeHead(method, path, headers) {
+  if (/[\r\n\0]/.test(String(method || "")) || /[\r\n\0]/.test(String(path || ""))) {
+    throw new Error("Invalid control character in WebSocket upgrade request line.");
+  }
   const lines = [`${method} ${path} HTTP/1.1`];
   for (const [key, val] of Object.entries(headers)) {
     if (val === undefined) continue;
+    if (/[\r\n\0:]/.test(key)) {
+      throw new Error("Invalid WebSocket upgrade header name.");
+    }
     if (Array.isArray(val)) {
-      for (const item of val) lines.push(`${key}: ${item}`);
+      for (const item of val) {
+        const s = String(item);
+        if (/[\r\n\0]/.test(s)) throw new Error("Invalid WebSocket upgrade header value.");
+        lines.push(`${key}: ${s}`);
+      }
     } else {
-      lines.push(`${key}: ${val}`);
+      const s = String(val);
+      if (/[\r\n\0]/.test(s)) throw new Error("Invalid WebSocket upgrade header value.");
+      lines.push(`${key}: ${s}`);
     }
   }
   return `${lines.join("\r\n")}\r\n\r\n`;
@@ -2500,6 +2546,8 @@ function classifyIpv4(ip) {
     (b0 === 100 && b1 >= 64 && b1 <= 127) || // 100.64.0.0/10 CGNAT/Tailscale
     (b0 === 192 && b1 === 0 && b2 === 0) || // 192.0.0.0/24 IETF protocol assignments
     (b0 === 192 && b1 === 0 && b2 === 2) || // TEST-NET-1
+    (b0 === 198 && b1 === 51 && b2 === 100) || // TEST-NET-2
+    (b0 === 203 && b1 === 0 && b2 === 113) || // TEST-NET-3
     (b0 === 198 && (b1 === 18 || b1 === 19)) // 198.18.0.0/15 benchmarking
   ) {
     return "reserved";
@@ -2577,6 +2625,18 @@ function classifyIpv6(ip) {
     const v4Class = classifyIpv4(v4);
     if (v4Class !== "public") return v4Class;
   }
+  // NAT64 well-known prefix 64:ff9b::/96 embedding an IPv4 address
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
+    const v4 = `${(groups[6] >>> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >>> 8) & 0xff}.${groups[7] & 0xff}`;
+    return classifyIpv4(v4);
+  }
+  // NAT64 local-use prefix 64:ff9b:1::/48
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups[2] === 0x0001) {
+    return "private_ula";
+  }
+  // Teredo 2001:0000::/32, documentation 2001:db8::/32, and discard-only 0100::/64
+  if (groups[0] === 0x2001 && (groups[1] === 0x0000 || groups[1] === 0x0db8)) return "reserved";
+  if (groups[0] === 0x0100 && groups[1] === 0 && groups[2] === 0 && groups[3] === 0) return "reserved";
   if ((groups[0] & 0xfe00) === 0xfc00) return "private_ula"; // fc00::/7 ULA
   if ((groups[0] & 0xffc0) === 0xfe80) return "link_local"; // fe80::/10 link-local
   if ((groups[0] & 0xffc0) === 0xfec0) return "reserved"; // fec0::/10 deprecated site-local
@@ -5713,7 +5773,7 @@ function unescapeShellDoubleQuoted(value) {
   return String(value ?? "").replace(/\\([\\"$`])/g, "$1");
 }
 
-function assertSafeRcPath(resolvedHome, resolvedRc) {
+function assertSafeHomeFilePath(resolvedHome, resolvedTarget, label = "shell rc") {
   let homeSt = null;
   try {
     homeSt = lstatSync(resolvedHome);
@@ -5729,9 +5789,9 @@ function assertSafeRcPath(resolvedHome, resolvedRc) {
     }
   }
 
-  const rel = relative(resolvedHome, resolvedRc);
+  const rel = relative(resolvedHome, resolvedTarget);
   if (!rel || rel === "." || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) {
-    throw new Error(`Refusing shell rc path outside HOME: ${sanitizeText(resolvedRc, 160)}`);
+    throw new Error(`Refusing ${label} path outside HOME: ${sanitizeText(resolvedTarget, 160)}`);
   }
 
   const parts = rel.split(sep).filter(Boolean);
@@ -5748,25 +5808,60 @@ function assertSafeRcPath(resolvedHome, resolvedRc) {
     const isLeaf = i === parts.length - 1;
     if (st.isSymbolicLink()) {
       throw new Error(
-        `Refusing symlink for ${isLeaf ? "shell rc file" : "shell rc parent directory"}: ${sanitizeText(cur, 160)}`,
+        `Refusing symlink for ${isLeaf ? `${label} file` : `${label} parent directory`}: ${sanitizeText(cur, 160)}`,
       );
     }
     if (isLeaf && !st.isFile()) {
-      throw new Error(`Refusing non-regular file for shell rc path: ${sanitizeText(cur, 160)}`);
+      throw new Error(`Refusing non-regular file for ${label} path: ${sanitizeText(cur, 160)}`);
     }
     if (!isLeaf && !st.isDirectory()) {
-      throw new Error(`Refusing non-directory parent for shell rc path: ${sanitizeText(cur, 160)}`);
+      throw new Error(`Refusing non-directory parent for ${label} path: ${sanitizeText(cur, 160)}`);
     }
   }
 
-  if (existsSync(resolvedHome) && existsSync(dirname(resolvedRc))) {
+  if (existsSync(resolvedHome) && existsSync(dirname(resolvedTarget))) {
     const realHome = realpathSync(resolvedHome);
-    const realParent = realpathSync(dirname(resolvedRc));
+    const realParent = realpathSync(dirname(resolvedTarget));
     const realRel = relative(realHome, realParent);
     if (realRel === ".." || realRel.startsWith(`..${sep}`) || isAbsolute(realRel)) {
-      throw new Error(`Refusing shell rc path outside HOME: ${sanitizeText(resolvedRc, 160)}`);
+      throw new Error(`Refusing ${label} path outside HOME: ${sanitizeText(resolvedTarget, 160)}`);
     }
   }
+}
+
+function assertSafeRcPath(resolvedHome, resolvedRc) {
+  assertSafeHomeFilePath(resolvedHome, resolvedRc, "shell rc");
+}
+
+/** Resolve and validate a Claude settings.json path strictly inside $HOME with no symlink escapes. */
+export function resolveSafeSettingsPath(rawSettingsPath, env = process.env, opts = {}) {
+  const rawHome = typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : HOME;
+  if (!rawHome || /[\x00-\x1f\x7f]/.test(rawHome)) {
+    throw new Error("Invalid HOME directory.");
+  }
+  const resolvedHome = resolve(rawHome);
+  const cwd = opts.cwd || process.cwd();
+  const trimmed = typeof rawSettingsPath === "string" ? rawSettingsPath.trim() : "";
+
+  let resolvedSettings;
+  if (trimmed) {
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new Error("Invalid --settings path: unsupported control characters.");
+    }
+    if (trimmed === "~") {
+      throw new Error('Invalid --settings path: expected a .json file inside $HOME, got "~".');
+    }
+    const expanded = trimmed.startsWith("~/") ? join(resolvedHome, trimmed.slice(2)) : trimmed;
+    resolvedSettings = isAbsolute(expanded) ? resolve(expanded) : resolve(cwd, expanded);
+  } else {
+    resolvedSettings = join(resolvedHome, ".claude", "settings.json");
+  }
+
+  if (!resolvedSettings.toLowerCase().endsWith(".json")) {
+    throw new Error(`Refusing non-.json settings path: ${sanitizeText(resolvedSettings, 160)}`);
+  }
+  assertSafeHomeFilePath(resolvedHome, resolvedSettings, "settings");
+  return resolvedSettings;
 }
 
 /** Resolve and validate a target shell profile path strictly inside $HOME. */
@@ -6815,10 +6910,10 @@ export async function runModelsCommand(cfg, deps = {}) {
   const configFile = deps.configFile !== undefined ? deps.configFile : CONFIG_FILE;
   const writeOut = deps.writeOut || ((s) => process.stdout.write(s));
   const effectiveCfg = mergeSavedConfig(cfg, configFile);
-  const homeDir = typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : HOME;
-  const settingsPath = effectiveCfg.modelsSettingsPath
-    ? expandHomePath(effectiveCfg.modelsSettingsPath, env)
-    : join(homeDir, ".claude", "settings.json");
+  const settingsPath =
+    effectiveCfg.modelsClear || effectiveCfg.modelsSync || effectiveCfg.modelsSettingsPath
+      ? resolveSafeSettingsPath(effectiveCfg.modelsSettingsPath || "", env, { cwd: deps.cwd })
+      : join(typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : HOME, ".claude", "settings.json");
 
   if (effectiveCfg.modelsClear) {
     const res = clearModelsFromSettings({ settingsPath });

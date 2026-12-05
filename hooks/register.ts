@@ -142,7 +142,12 @@ function canonicalModeFromCommand(parts: readonly string[]): string | null {
 
 function isLoopbackHostname(hostname: string): boolean {
   const bare = hostname.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  return bare === "localhost" || bare === "127.0.0.1" || bare === "::1";
+  if (bare === "localhost" || bare === "127.0.0.1" || bare === "::1") return true;
+  const ipv4Parts = bare.split(".");
+  if (ipv4Parts.length === 4 && ipv4Parts[0] === "127") {
+    return ipv4Parts.every((p) => /^\d{1,3}$/.test(p) && Number(p) <= 255);
+  }
+  return false;
 }
 
 function isInferenceLoopback(ic: Record<string, unknown> | null | undefined, fallbackUrl = ""): boolean {
@@ -274,11 +279,13 @@ function validateInferenceUrlValue(raw: string, proxyPort: number): { value: str
     hostBare === "0.0.0.0" ||
     hostBare === "::" ||
     hostBare.startsWith("169.254.") ||
-    hostBare.startsWith("fe80:")
+    hostBare.startsWith("fe80:") ||
+    hostBare.startsWith("::ffff:") ||
+    hostBare.startsWith("64:ff9b:")
   ) {
     return {
       value: "",
-      error: `Invalid inferenceUrl "${sanitizeOneLine(trimmed)}": link-local and unspecified hosts are not allowed.`,
+      error: `Invalid inferenceUrl "${sanitizeOneLine(trimmed)}": link-local, unspecified, or IPv4-embedded IPv6 hosts are not allowed.`,
     };
   }
   const effectivePort = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;

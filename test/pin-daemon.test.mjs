@@ -61,8 +61,10 @@ import {
   parseModelsListResponse,
   postConfigUpdate,
   probeDaemonHealth,
+  readMacOsKeychainCreds,
   resolveEffectiveArtifactMode,
   resolveInferenceModel,
+  resolveSafeSettingsPath,
   resolveSetupCliCommand,
   resolveShellRcPath,
   resolveStateDir,
@@ -75,6 +77,7 @@ import {
   stripOauthBetaHeader,
   syncModelsToSettings,
   updateShellRcFile,
+  writeMacOsKeychainCreds,
 } from "../bin/pin-daemon.mjs";
 import { formatStatusBadge, parsePluginConfig, register as registerPluginHooks } from "../hooks/register.ts";
 
@@ -6237,4 +6240,149 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
   const parsedBad = parsePluginConfig({ inferenceApiKeyEnv: "bad-env" });
   assert.match(parsedBad.configError, /Invalid inferenceApiKeyEnv/);
   assert.equal(formatStatusBadge(parsePluginConfig({ targetAccount: "default" }), "all-to-one", null), "personal-pin: default · all-to-one");
+});
+
+test("security hardening: NAT64/mapped-IPv6 SSRF, --settings HOME/symlink containment, Keychain stdin-only writes, and CRLF cred hygiene", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-sec-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. NAT64, Teredo, documentation, discard, TEST-NET-2/3, and IPv4-mapped loopback SSRF defenses
+  for (const blocked of [
+    "64:ff9b::169.254.169.254",
+    "64:ff9b::127.0.0.1",
+    "64:ff9b::10.0.0.1",
+    "64:ff9b:1::1",
+    "2001::1",
+    "2001:db8::1",
+    "100::1",
+    "198.51.100.1",
+    "203.0.113.1",
+  ]) {
+    assert.equal(isBlockedConnectTarget(blocked), true, `expected ${blocked} to be blocked`);
+  }
+  for (const badUrl of [
+    "https://[::ffff:127.0.0.1]:43118",
+    "https://[::ffff:127.0.0.1]:4000",
+    "https://[64:ff9b::169.254.169.254]/v1",
+    "https://[64:ff9b::127.0.0.1]/v1",
+    "https://[2001:db8::1]/v1",
+  ]) {
+    assert.throws(
+      () => parseInferenceEndpoint(badUrl, { proxyPort: 43118 }),
+      /blocked IP range|proxy port/i,
+      `expected parseInferenceEndpoint to reject ${badUrl}`,
+    );
+  }
+  assert.match(
+    parsePluginConfig({ inferenceUrl: "https://[::ffff:127.0.0.1]:43118", proxyPort: 43118 }).configError,
+    /not allowed/i,
+  );
+  assert.match(
+    parsePluginConfig({ inferenceUrl: "https://[64:ff9b::169.254.169.254]/v1", proxyPort: 43118 }).configError,
+    /not allowed/i,
+  );
+  assert.match(
+    parsePluginConfig({ inferenceUrl: "http://127.0.0.2:43118", proxyPort: 43118 }).configError,
+    /proxyPort 43118/,
+  );
+
+  // 2. --settings path containment inside $HOME, ancestor symlink escape rejection, and .json enforcement
+  const fakeHome = join(tmpDir, "home");
+  const outsideDir = join(tmpDir, "outside");
+  mkdirSync(join(fakeHome, ".claude"), { recursive: true });
+  mkdirSync(outsideDir, { recursive: true });
+  symlinkSync(outsideDir, join(fakeHome, "linked-dir"));
+  writeFileSync(join(outsideDir, "real.json"), "{}\n", { mode: 0o600 });
+  symlinkSync(join(outsideDir, "real.json"), join(fakeHome, ".claude", "link-settings.json"));
+
+  assert.equal(
+    resolveSafeSettingsPath("", { HOME: fakeHome }),
+    join(fakeHome, ".claude", "settings.json"),
+  );
+  assert.throws(
+    () => resolveSafeSettingsPath(join(outsideDir, "real.json"), { HOME: fakeHome }),
+    /outside HOME/i,
+  );
+  assert.throws(
+    () => resolveSafeSettingsPath(join(fakeHome, "linked-dir", "sub", "settings.json"), { HOME: fakeHome }),
+    /symlink/i,
+  );
+  assert.throws(
+    () => resolveSafeSettingsPath(join(fakeHome, ".claude", "link-settings.json"), { HOME: fakeHome }),
+    /symlink/i,
+  );
+  assert.throws(
+    () => resolveSafeSettingsPath(join(fakeHome, ".bashrc"), { HOME: fakeHome }),
+    /non-\.json/i,
+  );
+  await assert.rejects(
+    () =>
+      runModelsCommand(
+        { cmd: "models", modelsClear: true, modelsSettingsPath: join(outsideDir, "real.json") },
+        { env: { HOME: fakeHome }, configFile: null, writeOut: () => {} },
+      ),
+    /outside HOME/i,
+  );
+
+  // 3. writeMacOsKeychainCreds passes secrets only via `security -i` stdin (never argv) and read decodes hex fallback
+  const calls = [];
+  const fakeToken = ["oat", "secret", "never", "in", "argv"].join("-");
+  const okWrite = writeMacOsKeychainCreds(
+    { claudeAiOauth: { accessToken: fakeToken, refreshToken: "rt-1", expiresAt: 9999999999999 } },
+    "Claude Code-credentials",
+    (cmd, args, opts) => {
+      calls.push({ cmd, args, opts });
+      if (args[0] === "find-generic-password") {
+        return { status: 0, stdout: '"acct"<blob>="testuser"\n', stderr: "" };
+      }
+      return { status: 0, stdout: "", stderr: "" };
+    },
+  );
+  assert.equal(okWrite, true);
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].cmd, "security");
+  assert.deepEqual(calls[1].args, ["-i"]);
+  assert.equal(calls[1].args.join(" ").includes(fakeToken), false);
+  assert.match(calls[1].opts.input, /^add-generic-password -U -a "testuser" -s "Claude Code-credentials" -X [0-9a-f]+\n$/);
+  const hexMatch = calls[1].opts.input.match(/-X ([0-9a-f]+)\n$/);
+  assert.ok(hexMatch);
+  const decodedPayload = JSON.parse(Buffer.from(hexMatch[1], "hex").toString("utf8"));
+  assert.equal(decodedPayload.claudeAiOauth.accessToken, fakeToken);
+
+  // Reject quote/newline injection in Keychain account attribute
+  const badWrite = writeMacOsKeychainCreds(
+    { claudeAiOauth: { accessToken: fakeToken } },
+    "Claude Code-credentials",
+    (_cmd, args) => {
+      if (args[0] === "find-generic-password") {
+        return { status: 0, stdout: '"acct"<blob>="bad\nuser"\n', stderr: "" };
+      }
+      throw new Error("should not invoke security -i for invalid account attribute");
+    },
+  );
+  assert.equal(badWrite, false);
+
+  // readMacOsKeychainCreds handles hex-encoded output fallback
+  const hexRead = readMacOsKeychainCreds("Claude Code-credentials", () => ({
+    status: 0,
+    stdout: `${hexMatch[1]}\n`,
+    stderr: "",
+  }));
+  assert.equal(hexRead?.parsed?.claudeAiOauth?.accessToken, fakeToken);
+
+  // 4. Malformed credentials with CRLF control chars are rejected before header injection
+  const badCredsPath = join(tmpDir, "crlf-creds.json");
+  writeFileSync(
+    badCredsPath,
+    JSON.stringify({
+      claudeAiOauth: {
+        accessToken: "tok\r\nX-Injected: evil",
+        organizationUuid: "org\r\nBad: 1",
+        expiresAt: Date.now() + 3_600_000,
+      },
+    }),
+    { mode: 0o600 },
+  );
+  const badStore = createAuthStore({ credsPath: badCredsPath, claudeJsonPath: join(tmpDir, "none.json") });
+  assert.equal(await badStore.getPinnedAuth("default"), null);
 });
