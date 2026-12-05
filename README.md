@@ -52,6 +52,7 @@ Run these inside any Claude Code session:
 | `/personal-pin read-only` | Opt-in: keep Artifact reads working; block Artifact writes, shares, and `/v1/files` uploads locally (`HTTP 403`). |
 | `/personal-pin block` | Opt-in: block all Artifact reads, writes, shares, and `/v1/files` uploads locally (`HTTP 403`; `/rc` still pins if enabled). |
 | `/personal-pin off` | Pass-through Artifact routes on the active session account (keeps `/rc` pinned if enabled). |
+| `/personal-pin models` | List custom inference models or sync them to `/model` (`--sync`, `--clear`, `--replace`, `--models ...`). |
 | `/personal-pin setup` | Print non-mutating CA trust checks and copy-paste terminal `setup` commands. |
 | `/personal-pin restart` | Restart the daemon with current `userConfig` and enable proxy routing when CA is trusted. |
 | `rc` *(or `/rc`)* | Type `rc` alone in chat (or `/personal-pin rc` / `/rc`) to launch Remote Control on `targetAccount`. |
@@ -72,8 +73,69 @@ Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/persona
 > - **Normal chat inference** (`POST /v1/messages`, including local files read into chat context via Claude Code tools like `Read`) is not blocked, so coding sessions continue normally.
 
 > **How to tell it's working**
-> 1. **Live status line under the prompt:** Look directly below the Claude Code prompt for `personal-pin: <account> · all-to-one` (updates live when you switch modes with `/personal-pin <mode>`, or shows `personal-pin: setup needed (/personal-pin setup)` before the local CA is trusted).
-> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `artifacts`, `artifacts_blocked`, and `rc` request counters.
+> 1. **Live status line under the prompt:** Look directly below the Claude Code prompt for `personal-pin: <account> · all-to-one` (updates live when you switch modes with `/personal-pin <mode>`, appends `· llm:<host>` when an optional custom inference endpoint is active or `· llm:!key` if its API key failed to load, and shows `personal-pin: setup needed (/personal-pin setup)` before the local CA is trusted).
+> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `inference_custom`, `artifacts`, `artifacts_blocked`, and `rc` request counters.
+
+## Optional: Custom Inference Endpoint (Keep `/rc` with Kimi, GLM, LiteLLM, etc.)
+
+By default, custom inference routing is **OFF** (`inferenceUrl: ""`) and `POST /v1/messages` stays untouched on your active Anthropic session account.
+
+**Why configure it inside `personal-pin` instead of `ANTHROPIC_BASE_URL`?**  
+Claude Code hides Remote Control (`/rc`) whenever `ANTHROPIC_BASE_URL`, `ANTHROPIC_API_KEY`, or `ANTHROPIC_AUTH_TOKEN` are set in the client environment. Configuring your endpoint inside `personal-pin` keeps Claude Code authenticated via Anthropic OAuth — so `/rc`, `/artifacts`, and Anthropic session endpoints continue working — while `personal-pin` forwards **only** `POST /v1/messages*` to your Anthropic-compatible provider (such as Kimi, GLM, or a local LiteLLM gateway).
+
+### Setup
+
+1. **Leave client override env vars unset** when starting Claude Code so `/rc` stays visible:
+   ```bash
+   unset ANTHROPIC_BASE_URL ANTHROPIC_API_KEY ANTHROPIC_AUTH_TOKEN
+   ```
+   *(If any of these are set alongside custom inference, `personal-pin` warns you on session start.)*
+
+2. **Supply your API key outside `settings.json`** using either an environment variable or a `0600` key file:
+   ```bash
+   # Option A: Default environment variable (or pick a custom name via inferenceApiKeyEnv)
+   export PERSONAL_PIN_INFERENCE_API_KEY="<your-api-key>"
+
+   # Option B: Dedicated 0600 key file (non-symlink, owner-readable only)
+   chmod 600 ~/.config/personal-pin/inference.key
+   ```
+   > **Security Warning:** **NEVER** store raw API keys in `settings.json` (`pluginConfigs`), `config.json`, or CLI flags. Only put the env var *name* (`inferenceApiKeyEnv`) or the `0600` file *path* (`inferenceApiKeyFile`) in config.
+
+3. **Enable `inferenceUrl` in `userConfig`** (`/config` or `settings.json` under `pluginConfigs["personal-pin"]`):
+   ```json
+   {
+     "inferenceUrl": "https://api.kimi.com/coding",
+     "inferenceModel": "kimi-for-coding",
+     "inferenceAuthHeader": "x-api-key",
+     "inferenceApiKeyEnv": "PERSONAL_PIN_INFERENCE_API_KEY"
+   }
+   ```
+   - `inferenceModel` is optional: pass a single model name (e.g. `kimi-for-coding`) or a comma-separated tier mapping (`opus=...,sonnet=...,haiku=...,default=...`) matched case-insensitively against the requested model.
+   - `inferenceAuthHeader` supports `"x-api-key"` *(default)* or `"bearer"`.
+   - Local loopback HTTP endpoints (such as `http://127.0.0.1:4000` for LiteLLM or `llama-server`) are allowed without an API key when no key env/file is configured; non-loopback endpoints require `https://` and a valid key.
+
+### Showing Custom Models in Claude Code's `/model` Picker
+
+- **Automatic single-model entry:** When custom inference is active with an unambiguous default model (a single `inferenceModel` without `=`, or a `default=...` entry in a tier map), `hooks/register.ts` sets `ANTHROPIC_CUSTOM_MODEL_OPTION`, `ANTHROPIC_CUSTOM_MODEL_OPTION_NAME`, and `ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION` for the session (only when `ANTHROPIC_CUSTOM_MODEL_OPTION` is unset) so the custom model appears directly in `/model`. When custom inference is OFF, these variables are left untouched.
+- **Multi-model discovery & `/model` sync:** Use `personal-pin models` (or `/personal-pin models` in chat) to query `GET <inferenceUrl>/v1/models` and populate `modelPicker` in `~/.claude/settings.json` (with a `0600` timestamped backup before every write):
+  ```bash
+  # Discover available models from the configured custom endpoint
+  node ./bin/pin-daemon.mjs models
+
+  # Add discovered models (or an explicit --models csv) to ~/.claude/settings.json modelPicker
+  node ./bin/pin-daemon.mjs models --sync                     # behavesAs defaults to claude-sonnet-4-6
+  node ./bin/pin-daemon.mjs models --sync --replace           # optionally replace built-in Anthropic options
+
+  # Remove [personal-pin]-managed modelPicker entries cleanly
+  node ./bin/pin-daemon.mjs models --clear
+  ```
+- **Model ID passthrough vs. tier mapping:** When `inferenceUrl` is enabled, `GET /v1/models*` routes to your custom endpoint and non-Claude model IDs selected via `/model` (for example `kimi-k2-thinking` or `glm-4.7`) pass through unchanged, while Claude Code's built-in `claude-*` / Haiku / Sonnet subagent calls map automatically according to `inferenceModel`.
+
+### Secret Isolation & Fail-Closed Guarantees
+
+- **Zero OAuth leakage:** Custom `POST /v1/messages*` requests strip `authorization` (in `x-api-key` mode), `x-organization-uuid`, `x-trusted-device-token`, `x-anthropic-billing-header`, `cookie`, and `oauth-*` tokens from `anthropic-beta`.
+- **Zero custom-key leakage:** Your custom inference API key is **never** sent to `api.anthropic.com` (`/v1/oauth/*`, `/api/claude_code/*`, `/v1/sessions*`, `/v1/artifacts*`, `/v1/files*`), and is never written to `config.json`, CLI arguments, logs, or `/__personal_pin_health`.
+- **Fail-closed (`HTTP 503`):** If the API key is missing for an external HTTPS endpoint, or if `inferenceApiKeyFile` is a symlink or has permissions looser than `0600`, `personal-pin` returns `503` locally and **never** falls back to Anthropic OAuth or Anthropic billing.
 
 ## Support & Requirements
 
@@ -108,8 +170,9 @@ flowchart LR
         MULTI["$CLAUDE_ACCOUNTS_DIR/<account>/\n.credentials.json + .claude.json"]
     end
 
-    subgraph Anthropic["Anthropic Endpoints"]
-        API_MSG["api.anthropic.com\nPOST /v1/messages"]
+    subgraph Anthropic["Anthropic & Optional Custom Inference"]
+        API_MSG["api.anthropic.com\nPOST /v1/messages (default)"]
+        CUSTOM_MSG["Optional Custom Endpoint\n(inferenceUrl, POST /v1/messages*)"]
         API_RC["api.anthropic.com\n/v1/environments/bridge\n/v1/sessions\n/v2/session_ingress"]
         MCP["mcp-proxy.anthropic.com\nArtifacts / Claude_Docs"]
         OAUTH["platform.claude.com\nPOST /v1/oauth/token"]
@@ -119,7 +182,8 @@ flowchart LR
     CC -->|"CONNECT api.anthropic.com / mcp-proxy.anthropic.com"| PIN
     DEF -.->|"Pinned & fallback tokens"| PIN
     MULTI -.->|"Named account tokens"| PIN
-    PIN -->|"Direct TLS (default)"| API_MSG
+    PIN -->|"Direct TLS (default OFF)"| API_MSG
+    PIN -->|"Opt-in inferenceUrl (custom key, stripped OAuth)"| CUSTOM_MSG
     PIN -->|"Direct TLS (pinned Bearer)"| API_RC
     PIN -->|"Direct TLS (pinned / fallback Bearer)"| MCP
     PIN -.->|"OAuth refresh"| OAUTH
@@ -153,7 +217,12 @@ flowchart TD
     HOST_CHECK -->|"api.anthropic.com\n/v1/environments/bridge\n/v1/sessions /v2/session_ingress"| SWAP_RC["Inject pinned account Bearer\n(fail closed 503 if creds missing)"]
     SWAP_RC --> UPSTREAM
 
-    HOST_CHECK -->|"api.anthropic.com\nPOST /v1/messages and pass-through\n(including GET/HEAD /v1/files unless block)"| KEEP_TOKEN["Keep original session Authorization\nand active org headers"]
+    HOST_CHECK -->|"api.anthropic.com\nPOST /v1/messages*"| INFER_CHECK{"inferenceUrl configured?"}
+    INFER_CHECK -->|"No (default)"| KEEP_TOKEN["Keep original session Authorization\nand active org headers"]
+    INFER_CHECK -->|"Yes (opt-in)"| CUSTOM_INF["Strip OAuth headers, rewrite model if set,\ninject custom key (fail closed 503 if invalid)"]
+    CUSTOM_INF --> CUSTOM_DEST(["Custom Anthropic-Compatible Endpoint"])
+
+    HOST_CHECK -->|"api.anthropic.com pass-through\n(including GET/HEAD /v1/files unless block)"| KEEP_TOKEN
     KEEP_TOKEN --> UPSTREAM
 
     UPSTREAM --> DEST(["Anthropic Cloud"])
@@ -259,6 +328,11 @@ Configure in Claude Code (`/config` or `settings.json` under `pluginConfigs["per
 | `pinArtifacts` | `boolean` | `true` | Enable/disable artifact pinning (`false` sets `"off"`, except explicit `"read-only"` or `"block"`). |
 | `artifactReadFallback` | `boolean` | `true` | Fall back on `403`/`404` artifact reads across session and discovered accounts (`false` narrows `"all-to-one"` to `"one-to-one"`). |
 | `pinRemoteControl` | `boolean` | `true` | Pin Remote Control routes (`/v1/environments/bridge`, `/v1/sessions*`, `/v2/session_ingress*`, `/v1/code/*` excluding `worker_jwt`) to `targetAccount`. |
+| `inferenceUrl` | `string` | `""` | Opt-in Anthropic-compatible inference base URL (`https://...` or loopback `http://...`). Leave `""` for standard Anthropic inference. Never embed username/password. |
+| `inferenceModel` | `string` | `""` | Optional single model name (`kimi-for-coding`) or tier mapping (`opus=...,sonnet=...,haiku=...,default=...`). |
+| `inferenceAuthHeader` | `string` | `"x-api-key"` | Auth header sent to the custom inference endpoint (`"x-api-key"` or `"bearer"`). |
+| `inferenceApiKeyEnv` | `string` | `"PERSONAL_PIN_INFERENCE_API_KEY"` | Environment variable name (`^[A-Z_][A-Z0-9_]{0,63}$`) holding the custom API key (never put the key itself in `settings.json`). |
+| `inferenceApiKeyFile` | `string` | `""` | Optional path to a `0600` non-symlink file containing the custom inference API key. |
 
 </details>
 
@@ -278,6 +352,7 @@ node ./bin/pin-daemon.mjs setup --print
 
 # Daemon lifecycle & diagnostics
 node ./bin/pin-daemon.mjs ensure --account default --email you@example.com --port 43118
+node ./bin/pin-daemon.mjs ensure --inference-url https://api.kimi.com/coding --inference-model kimi-for-coding --inference-api-key-env PERSONAL_PIN_INFERENCE_API_KEY
 node ./bin/pin-daemon.mjs restart
 node ./bin/pin-daemon.mjs status
 node ./bin/pin-daemon.mjs json
@@ -289,6 +364,11 @@ node ./bin/pin-daemon.mjs mode all-to-one
 node ./bin/pin-daemon.mjs all-to-all
 node ./bin/pin-daemon.mjs read-only
 node ./bin/pin-daemon.mjs block
+
+# Custom inference /model picker discovery and settings.json sync
+node ./bin/pin-daemon.mjs models
+node ./bin/pin-daemon.mjs models --sync --behaves-as claude-sonnet-4-6
+node ./bin/pin-daemon.mjs models --clear
 ```
 
 Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machine-readable output.
@@ -309,6 +389,19 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `--pin-rc <0\|1>` | `0` or `1` | Enable or disable Remote Control pinning. |
 | `--upstream-direct <0\|1>` | `0` or `1` | Connect directly to Anthropic (`1`, default) or chain through `--upstream-proxy-port` (`0`). |
 | `--upstream-proxy-port <port>` | `0..65535` | Optional upstream HTTP `CONNECT` proxy port (`0` disables chaining). |
+| `--inference-url <url>` | `https://...` or loopback `http://...` | Opt-in custom Anthropic-compatible inference base URL (`""` disables). |
+| `--inference-model <spec>` | String or `opus=...,sonnet=...,haiku=...` | Optional single model override or comma-separated tier mapping. |
+| `--inference-auth-header <hdr>` | `x-api-key \| bearer` | Auth header sent to the custom inference endpoint (default `x-api-key`). |
+| `--inference-api-key-env <var>` | Env var name | Name of the env var holding the custom inference API key (default `PERSONAL_PIN_INFERENCE_API_KEY`). |
+| `--inference-api-key-file <path>` | File path (`0600`) | Optional path to a `0600` non-symlink file holding the custom inference API key. |
+| `--sync` | Flag (`models` only) | Sync discovered (or `--models`) custom models into `modelPicker.options` in `settings.json` (creates `0600` backup). |
+| `--clear` | Flag (`models` only) | Remove `[personal-pin]`-managed rows from `modelPicker.options` in `settings.json` (creates `0600` backup). |
+| `--replace` | Flag (`models --sync`) | Set `modelPicker.replaceBuiltInOptions = true` when syncing models. |
+| `--models <csv>` | Comma-separated IDs (`models --sync`) | Explicit model ID list instead of querying `/v1/models`. |
+| `--behaves-as <model>` | Model ID (`models --sync`) | Anthropic capability hint for synced custom models (default `claude-sonnet-4-6`). |
+| `--filter <substr>` | Substring (`models`) | Filter discovered models case-insensitively by ID/name. |
+| `--limit <n>` | `1..100` (`models`) | Maximum models to sync (default `25`, max `100`). |
+| `--settings <path>` | File path (`models`) | Target `settings.json` path for `--sync` / `--clear` (default `~/.claude/settings.json`). |
 | `--json` | Flag | Output JSON from `ensure`, `restart`, `status`, `setup`, or `trust-ca`. |
 
 </details>
@@ -329,6 +422,13 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `PERSONAL_PIN_UPSTREAM_PROXY_PORT` / `UPSTREAM_PROXY_PORT` | `0` | Optional upstream HTTP proxy port (`0` = disabled). |
 | `PERSONAL_PIN_UPSTREAM_CA_CERT` / `PERSONAL_PIN_UPSTREAM_CA_KEY` | unset | Optional custom upstream/MITM CA certificate and key paths. |
 | `PERSONAL_PIN_NODE` | unset | Explicit path to `node` if not on the GUI session `PATH`. |
+| `PERSONAL_PIN_INFERENCE_URL` | `""` | Opt-in custom Anthropic-compatible inference base URL (default off). |
+| `PERSONAL_PIN_INFERENCE_MODEL` | `""` | Optional model override or `opus=...,sonnet=...,haiku=...,default=...` tier mapping. |
+| `PERSONAL_PIN_INFERENCE_AUTH_HEADER` | `x-api-key` | Custom inference auth header (`x-api-key` or `bearer`). |
+| `PERSONAL_PIN_INFERENCE_API_KEY_ENV` | `PERSONAL_PIN_INFERENCE_API_KEY` | Env var name holding the custom inference API key. |
+| `PERSONAL_PIN_INFERENCE_API_KEY_FILE` | `""` | Optional `0600` file path holding the custom inference API key. |
+| `PERSONAL_PIN_INFERENCE_API_KEY` | unset | Default env var read for the custom inference API key (never persisted). |
+| `PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE` | `0` | Set `1` to allow RFC1918/ULA `https://` custom inference targets (link-local/IMDS always blocked). |
 | `NODE_EXTRA_CA_CERTS` | unset | Path to the local CA PEM so Node.js/Claude Code trusts the MITM certificate. |
 
 </details>
@@ -341,6 +441,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 - **SSRF & tunnel isolation**: Non-intercepted `CONNECT` tunnels validate port `1..65535`, parse bracketed IPv6, and block loopback, link-local/IMDS (`169.254.0.0/16`), RFC1918, and ULA targets by default. Inner `Host` headers must match the `CONNECT` target and `INTERCEPT_HOSTS`.
 - **Canonical route matching & fail-closed pinning**: Paths are URL-decoded and normalized before classification; `..` traversal and ambiguous MCP tool names are rejected; pinned writes and `/rc` fail closed (`503`) if pinned credentials are unavailable rather than leaking active session tokens.
 - **Header & key hygiene**: `cookie`, foreign `x-organization-uuid`, and cross-account `x-trusted-device-token` headers are stripped on pinned requests; private keys are created `0600` inside `0700` directories; standalone local CA certificates are never added to upstream TLS trust roots.
+- **Custom inference isolation & SSRF defense**: When `inferenceUrl` is configured, embedded URL credentials and non-loopback `http://` targets are rejected, DNS resolutions are verified against SSRF ranges (`169.254.0.0/16`, `fe80::/10`, unspecified, and private ranges unless `PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE=1`), OAuth headers (`authorization`, `x-organization-uuid`, `x-trusted-device-token`, `x-anthropic-billing-header`, `cookie`, and `oauth-*` tokens in `anthropic-beta`) are stripped before forwarding to the custom endpoint, `inferenceApiKeyFile` enforces non-symlink regular file + `0600` permissions, external endpoints fail closed (`503`) without falling back to Anthropic billing, and custom API keys are never sent to `api.anthropic.com` or exposed in `config.json`, CLI args, logs, or health responses.
 
 </details>
 

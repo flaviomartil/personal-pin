@@ -9,6 +9,7 @@ import {
   closeSync,
   constants as fsConstants,
   existsSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   openSync,
@@ -76,6 +77,7 @@ const UPSTREAM_IDLE_TIMEOUT_MS = 660_000;
 const MAX_UPSTREAM_SOCKETS = 256;
 const MAX_AUTH_STORES = 64;
 const MAX_RETRY_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_CUSTOM_INFERENCE_BODY_BYTES = 16 * 1024 * 1024;
 const MAX_OAUTH_RESP_BYTES = 64 * 1024;
 const MAX_CONTROL_BODY_BYTES = 64 * 1024;
 const MAX_LOG_BYTES = 1024 * 1024;
@@ -83,6 +85,10 @@ const DEFAULT_ACCOUNTS_DIR = resolveAccountsDir();
 const INTERCEPT_HOSTS = new Set(["api.anthropic.com", "mcp-proxy.anthropic.com"]);
 
 export const ACCOUNT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+export const ENV_VAR_NAME_RE = /^[A-Z_][A-Z0-9_]{0,63}$/;
+export const DEFAULT_INFERENCE_API_KEY_ENV = "PERSONAL_PIN_INFERENCE_API_KEY";
+export const INFERENCE_AUTH_HEADERS = ["x-api-key", "bearer"];
+const INFERENCE_MODEL_TIERS = new Set(["opus", "sonnet", "haiku", "default"]);
 const HOST_CERT_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
 
 export const ARTIFACT_MODES = ["all-to-one", "all-to-all", "one-to-one", "read-only", "block", "off"];
@@ -274,7 +280,370 @@ export function resolveEffectiveArtifactMode(cfg) {
   return "all-to-one";
 }
 
-/** Load persisted config.json safely, validating account names and rejecting symlinks. */
+/** Normalize and validate custom inference auth header ("x-api-key" or "bearer"). */
+export function normalizeInferenceAuthHeader(raw) {
+  if (raw === undefined || raw === null) return "x-api-key";
+  const str = String(raw);
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error("Invalid inference auth header: unsupported control characters.");
+  }
+  const trimmed = str.trim().toLowerCase();
+  if (!trimmed) return "x-api-key";
+  if (!INFERENCE_AUTH_HEADERS.includes(trimmed)) {
+    throw new Error(
+      `Invalid inference auth header "${sanitizeText(trimmed, 64)}". Expected "x-api-key" or "bearer".`,
+    );
+  }
+  return trimmed;
+}
+
+/** Validate and normalize custom inference API key env var name (default: PERSONAL_PIN_INFERENCE_API_KEY). */
+export function normalizeInferenceApiKeyEnv(raw, fallback = DEFAULT_INFERENCE_API_KEY_ENV) {
+  if (raw === undefined || raw === null) return fallback;
+  const str = String(raw);
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error("Invalid inference API key env name: unsupported control characters.");
+  }
+  const trimmed = str.trim();
+  if (!trimmed) return fallback;
+  if (!ENV_VAR_NAME_RE.test(trimmed)) {
+    throw new Error(
+      `Invalid inference API key env "${sanitizeText(trimmed, 64)}". Must match ${ENV_VAR_NAME_RE.source}.`,
+    );
+  }
+  return trimmed;
+}
+
+/** Validate and normalize custom inference API key file path. */
+export function normalizeInferenceApiKeyFile(raw) {
+  if (raw === undefined || raw === null) return "";
+  const str = String(raw);
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error("Invalid inference API key file path: unsupported control characters.");
+  }
+  const trimmed = str.trim();
+  if (!trimmed) return "";
+  if (trimmed.startsWith("-")) {
+    throw new Error("Invalid inference API key file path: value must not start with '-'.");
+  }
+  return trimmed;
+}
+
+function expandHomePath(filePath, env = process.env) {
+  const homeDir = env?.HOME || HOME;
+  if (filePath === "~") return homeDir;
+  if (filePath.startsWith("~/")) return join(homeDir, filePath.slice(2));
+  return filePath;
+}
+
+/**
+ * Parse and validate an opt-in Anthropic-compatible custom inference endpoint URL.
+ * Returns null when empty/whitespace, or normalized { origin, host, port, pathname, protocol, isLoopback, hostname }.
+ */
+export function parseInferenceEndpoint(raw, { proxyPort, allowPrivate = false } = {}) {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string") {
+    throw new Error("Invalid inference URL: expected a string.");
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error("Invalid inference URL: unsupported control characters.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/\s/.test(trimmed)) {
+    throw new Error("Invalid inference URL: whitespace is not allowed.");
+  }
+
+  let parsed;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    throw new Error(`Invalid inference URL "${sanitizeText(trimmed, 120)}".`);
+  }
+
+  const schemeEnd = trimmed.indexOf("://");
+  const authorityPart = schemeEnd >= 0 ? trimmed.slice(schemeEnd + 3).split(/[/?#]/, 1)[0] : "";
+  if (parsed.username !== "" || parsed.password !== "" || authorityPart.includes("@")) {
+    throw new Error("Invalid inference URL: embedded username or password credentials are not allowed.");
+  }
+  if (parsed.search || parsed.hash) {
+    throw new Error("Invalid inference URL: query strings and fragments are not allowed on the base URL.");
+  }
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new Error(
+      `Invalid inference URL "${sanitizeText(trimmed, 120)}": only https:// or loopback http:// is supported.`,
+    );
+  }
+
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, "").toLowerCase();
+  if (!bareHost) {
+    throw new Error("Invalid inference URL: missing hostname.");
+  }
+
+  const isLoopback =
+    bareHost === "localhost" ||
+    bareHost === "::1" ||
+    (net.isIPv4(bareHost) && classifyIpv4(bareHost) === "loopback");
+
+  if (parsed.protocol === "http:" && !isLoopback) {
+    throw new Error(
+      `Invalid inference URL "${sanitizeText(trimmed, 120)}": http:// is only allowed on loopback (127.0.0.1, localhost, [::1]); use https://.`,
+    );
+  }
+
+  const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) {
+    throw new Error(`Invalid inference URL port in "${sanitizeText(trimmed, 120)}".`);
+  }
+
+  const boundProxyPort = Number(proxyPort);
+  if (isLoopback && Number.isInteger(boundProxyPort) && boundProxyPort > 0 && port === boundProxyPort) {
+    throw new Error(`Invalid inference URL: cannot point to the personal-pin proxy port (${boundProxyPort}).`);
+  }
+
+  if (net.isIP(bareHost)) {
+    const ipClass = classifyIpAddress(bareHost);
+    if (
+      ipClass === "link_local" ||
+      ipClass === "unspecified" ||
+      ipClass === "multicast" ||
+      ipClass === "reserved" ||
+      ipClass === "invalid"
+    ) {
+      throw new Error(`Invalid inference URL host "${sanitizeText(bareHost, 64)}": blocked IP range.`);
+    }
+    if ((ipClass === "private_rfc1918" || ipClass === "private_ula") && !allowPrivate) {
+      throw new Error(
+        `Invalid inference URL private host "${sanitizeText(bareHost, 64)}": set PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE=1 to allow RFC1918/ULA endpoints.`,
+      );
+    }
+  } else if (
+    !isLoopback &&
+    !allowPrivate &&
+    (bareHost.endsWith(".localhost") || bareHost.endsWith(".local") || bareHost.endsWith(".internal"))
+  ) {
+    throw new Error(
+      `Invalid inference URL private hostname "${sanitizeText(bareHost, 64)}": set PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE=1 to allow local/internal endpoints.`,
+    );
+  }
+
+  return {
+    origin: parsed.origin,
+    host: parsed.host,
+    port,
+    pathname: parsed.pathname || "/",
+    protocol: parsed.protocol,
+    isLoopback,
+    hostname: bareHost,
+  };
+}
+
+function normalizeInferenceUrlForCompare(raw, proxyPort, allowPrivate = false) {
+  const ep = parseInferenceEndpoint(raw, { proxyPort, allowPrivate });
+  if (!ep) return "";
+  const cleanPath = ep.pathname.replace(/\/+$/, "");
+  return `${ep.origin}${cleanPath}`;
+}
+
+/**
+ * Join a custom inference base pathname with an incoming request path+query, avoiding double slashes
+ * and deduplicating a shared /v1 prefix (e.g. https://host/v1 + /v1/messages -> /v1/messages).
+ */
+export function joinInferenceTargetPath(basePathname, reqPathWithQuery) {
+  const rawIncoming = String(reqPathWithQuery || "/");
+  const hashIdx = rawIncoming.indexOf("#");
+  const withoutHash = hashIdx === -1 ? rawIncoming : rawIncoming.slice(0, hashIdx);
+  const qIdx = withoutHash.indexOf("?");
+  const rawReqPath = qIdx === -1 ? withoutHash : withoutHash.slice(0, qIdx);
+  const query = qIdx === -1 ? "" : withoutHash.slice(qIdx);
+
+  let base = String(basePathname || "/").trim() || "/";
+  if (!base.startsWith("/")) base = `/${base}`;
+  base = base.replace(/\/+/g, "/").replace(/\/+$/, "") || "/";
+
+  let reqPath = rawReqPath.trim() || "/";
+  if (!reqPath.startsWith("/")) reqPath = `/${reqPath}`;
+  reqPath = reqPath.replace(/\/+/g, "/");
+
+  if (base === "/v1" || base.endsWith("/v1")) {
+    if (reqPath === "/v1") {
+      reqPath = "";
+    } else if (reqPath.startsWith("/v1/")) {
+      reqPath = reqPath.slice(3);
+    }
+  }
+
+  let joined;
+  if (base === "/") {
+    joined = reqPath || "/";
+  } else if (reqPath === "" || reqPath === "/") {
+    joined = reqPath === "/" && base !== "/v1" && !base.endsWith("/v1") ? `${base}/` : base;
+    if (reqPath === "/" && base === "/") joined = "/";
+  } else {
+    joined = `${base}${reqPath}`;
+  }
+  return `${joined || "/"}${query}`;
+}
+
+const CLAUDE_MODEL_OR_ALIAS_RE = /^(claude[-_.]|(opus|sonnet|haiku|fable)(\[1m\])?$)/i;
+
+/**
+ * Resolve custom inference model override from a single model ID or comma-separated tier mapping
+ * (opus=...,sonnet=...,haiku=...,default=...). Preserves non-Claude custom model IDs as-is.
+ */
+export function resolveInferenceModel(requestedModel, spec) {
+  if (spec === undefined || spec === null) return requestedModel;
+  const rawSpec = String(spec);
+  if (/[\x00-\x1f\x7f]/.test(rawSpec)) {
+    throw new Error("Invalid inference model specification: unsupported control characters.");
+  }
+  const trimmed = rawSpec.trim();
+  if (!trimmed) return requestedModel;
+
+  const tierMap = new Map();
+  let isTierSpec = false;
+  if (trimmed.includes("=")) {
+    isTierSpec = true;
+    for (const part of trimmed.split(",")) {
+      const seg = part.trim();
+      if (!seg) {
+        throw new Error("Invalid inference model tier mapping: empty segment.");
+      }
+      const eqIdx = seg.indexOf("=");
+      if (eqIdx <= 0) {
+        throw new Error(`Invalid inference model mapping "${sanitizeText(seg, 64)}": expected tier=model.`);
+      }
+      const tier = seg.slice(0, eqIdx).trim().toLowerCase();
+      const target = seg.slice(eqIdx + 1).trim();
+      if (!INFERENCE_MODEL_TIERS.has(tier) || !target) {
+        throw new Error(
+          `Invalid inference model tier "${sanitizeText(tier, 32)}": expected opus, sonnet, haiku, or default with a non-empty model.`,
+        );
+      }
+      tierMap.set(tier, target);
+    }
+  }
+
+  const reqTrimmed = typeof requestedModel === "string" ? requestedModel.trim() : "";
+  if (reqTrimmed !== "" && !CLAUDE_MODEL_OR_ALIAS_RE.test(reqTrimmed)) {
+    return requestedModel;
+  }
+  if (!isTierSpec) return trimmed;
+
+  const reqLower = reqTrimmed.toLowerCase();
+  if (reqLower.includes("opus") && tierMap.has("opus")) return tierMap.get("opus");
+  if (reqLower.includes("sonnet") && tierMap.has("sonnet")) return tierMap.get("sonnet");
+  if (reqLower.includes("haiku") && tierMap.has("haiku")) return tierMap.get("haiku");
+  if (tierMap.has("default")) return tierMap.get("default");
+  return requestedModel;
+}
+
+/** Strip oauth-* tokens from an anthropic-beta header value, returning null if none remain. */
+export function stripOauthBetaHeader(value) {
+  if (value === undefined || value === null) return null;
+  const combined = Array.isArray(value) ? value.join(",") : String(value);
+  const kept = combined
+    .split(",")
+    .map((tok) => tok.trim())
+    .filter((tok) => tok !== "" && !/^oauth-/i.test(tok));
+  return kept.length > 0 ? kept.join(",") : null;
+}
+
+/**
+ * Load custom inference API key from a 0600 file (taking precedence if configured) or env var.
+ * Returns { key, source: "file" | "env" | "none" | "error", error?: string } without logging key material.
+ */
+export function loadInferenceApiKey(cfg = {}, env = process.env) {
+  const rawFile = typeof cfg?.inferenceApiKeyFile === "string" ? cfg.inferenceApiKeyFile.trim() : "";
+  if (rawFile) {
+    if (/[\x00-\x1f\x7f]/.test(rawFile)) {
+      return { key: "", source: "error", error: "Invalid inference API key file path." };
+    }
+    const resolvedFile = expandHomePath(rawFile, env);
+    let st;
+    try {
+      st = lstatSync(resolvedFile);
+    } catch (err) {
+      return {
+        key: "",
+        source: "error",
+        error: `Cannot access inference API key file: ${sanitizeText(err?.code || err?.message || "stat_failed", 120)}`,
+      };
+    }
+    if (st.isSymbolicLink()) {
+      return { key: "", source: "error", error: "Refusing symlink for inference API key file." };
+    }
+    if (!st.isFile()) {
+      return { key: "", source: "error", error: "Inference API key path must be a regular file." };
+    }
+    if (process.platform !== "win32" && (st.mode & 0o077) !== 0) {
+      return {
+        key: "",
+        source: "error",
+        error: "Inference API key file permissions are too permissive (require 0600 or stricter).",
+      };
+    }
+    let fd = -1;
+    try {
+      const noFollowFlag = fsConstants.O_NOFOLLOW ?? 0;
+      fd = openSync(resolvedFile, fsConstants.O_RDONLY | noFollowFlag);
+      const fst = fstatSync(fd);
+      if (fst.isSymbolicLink() || !fst.isFile()) {
+        return { key: "", source: "error", error: "Inference API key path must be a regular file." };
+      }
+      if (process.platform !== "win32" && (fst.mode & 0o077) !== 0) {
+        return {
+          key: "",
+          source: "error",
+          error: "Inference API key file permissions are too permissive (require 0600 or stricter).",
+        };
+      }
+      const key = readFileSync(fd, "utf8").trim();
+      if (!key) {
+        return { key: "", source: "error", error: "Inference API key file is empty." };
+      }
+      if (/[\x00-\x1f\x7f]/.test(key)) {
+        return { key: "", source: "error", error: "Inference API key file contains invalid control characters." };
+      }
+      return { key, source: "file" };
+    } catch (err) {
+      return {
+        key: "",
+        source: "error",
+        error: `Failed to read inference API key file: ${sanitizeText(err?.code || err?.message || "read_failed", 120)}`,
+      };
+    } finally {
+      if (fd >= 0) {
+        try {
+          closeSync(fd);
+        } catch {}
+      }
+    }
+  }
+
+  let envName;
+  try {
+    envName = normalizeInferenceApiKeyEnv(cfg?.inferenceApiKeyEnv, DEFAULT_INFERENCE_API_KEY_ENV);
+  } catch (err) {
+    return { key: "", source: "error", error: sanitizeText(err?.message || "Invalid inferenceApiKeyEnv.", 160) };
+  }
+
+  const rawEnvVal = env && typeof env[envName] === "string" ? env[envName] : "";
+  const trimmedKey = rawEnvVal.trim();
+  if (!trimmedKey) {
+    return { key: "", source: "none" };
+  }
+  if (/[\x00-\x1f\x7f]/.test(trimmedKey)) {
+    return {
+      key: "",
+      source: "error",
+      error: `Environment variable ${envName} contains invalid control characters.`,
+    };
+  }
+  return { key: trimmedKey, source: "env" };
+}
+
+/** Load persisted config.json safely, validating account names, inference fields, and rejecting symlinks. */
 export function loadPersistedConfig(configFile = CONFIG_FILE) {
   if (!configFile) return {};
   try {
@@ -296,22 +665,65 @@ export function loadPersistedConfig(configFile = CONFIG_FILE) {
     if (typeof parsed.email === "string") {
       out.email = sanitizeText(parsed.email.trim(), 254);
     }
+    if (typeof parsed.inferenceUrl === "string") {
+      try {
+        const ep = parseInferenceEndpoint(parsed.inferenceUrl, { allowPrivate: true });
+        out.inferenceUrl = ep ? `${ep.origin}${ep.pathname === "/" ? "" : ep.pathname.replace(/\/+$/, "")}` : "";
+      } catch {}
+    }
+    if (typeof parsed.inferenceModel === "string") {
+      try {
+        const trimmedModel = parsed.inferenceModel.trim();
+        if (trimmedModel) resolveInferenceModel("claude-sonnet-4-5", trimmedModel);
+        out.inferenceModel = trimmedModel;
+      } catch {}
+    }
+    if (typeof parsed.inferenceAuthHeader === "string") {
+      try {
+        out.inferenceAuthHeader = normalizeInferenceAuthHeader(parsed.inferenceAuthHeader);
+      } catch {}
+    }
+    if (typeof parsed.inferenceApiKeyEnv === "string") {
+      try {
+        out.inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(parsed.inferenceApiKeyEnv);
+      } catch {}
+    }
+    if (typeof parsed.inferenceApiKeyFile === "string") {
+      try {
+        out.inferenceApiKeyFile = normalizeInferenceApiKeyFile(parsed.inferenceApiKeyFile);
+      } catch {}
+    }
     return out;
   } catch {
     return {};
   }
 }
 
-/** Atomically save { artifactMode, account, email } to config.json. */
+/** Atomically save non-secret configuration fields to config.json (never persists API key values). */
 export function savePersistedConfig(cfg, configFile = CONFIG_FILE) {
   if (!configFile) return null;
   const mode = resolveEffectiveArtifactMode(cfg);
   const account = assertValidAccountName(String(cfg.account || "default").trim(), "account");
   const email = typeof cfg.email === "string" ? sanitizeText(cfg.email.trim(), 254) : "";
+  const rawInferenceUrl = typeof cfg.inferenceUrl === "string" ? cfg.inferenceUrl.trim() : "";
+  const inferenceUrl = rawInferenceUrl
+    ? normalizeInferenceUrlForCompare(rawInferenceUrl, cfg.port, true)
+    : "";
+  const inferenceModel = typeof cfg.inferenceModel === "string" ? cfg.inferenceModel.trim() : "";
+  if (inferenceModel) resolveInferenceModel("claude-sonnet-4-5", inferenceModel);
+  const inferenceAuthHeader = normalizeInferenceAuthHeader(cfg.inferenceAuthHeader);
+  const inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(cfg.inferenceApiKeyEnv);
+  const inferenceApiKeyFile = normalizeInferenceApiKeyFile(cfg.inferenceApiKeyFile);
+
   const payload = {
     artifactMode: mode,
     account,
     email,
+    inferenceUrl,
+    inferenceModel,
+    inferenceAuthHeader,
+    inferenceApiKeyEnv,
+    inferenceApiKeyFile,
     updatedAt: new Date().toISOString(),
   };
   writeFileAtomic(configFile, JSON.stringify(payload, null, 2) + "\n", 0o600);
@@ -381,6 +793,25 @@ export function parseArgs(argv, env = process.env) {
     pinRc: env.PERSONAL_PIN_RC !== "0",
     upstreamDirect: env.PERSONAL_PIN_UPSTREAM_DIRECT !== "0",
     upstreamProxyPort: resolveUpstreamProxyPort(rawEnvUpstreamPort, disabledUpstream),
+    inferenceUrl: typeof env.PERSONAL_PIN_INFERENCE_URL === "string" ? env.PERSONAL_PIN_INFERENCE_URL.trim() : "",
+    inferenceUrlExplicit: env.PERSONAL_PIN_INFERENCE_URL !== undefined,
+    inferenceModel: typeof env.PERSONAL_PIN_INFERENCE_MODEL === "string" ? env.PERSONAL_PIN_INFERENCE_MODEL.trim() : "",
+    inferenceModelExplicit: env.PERSONAL_PIN_INFERENCE_MODEL !== undefined,
+    inferenceAuthHeader: normalizeInferenceAuthHeader(env.PERSONAL_PIN_INFERENCE_AUTH_HEADER),
+    inferenceAuthHeaderExplicit: env.PERSONAL_PIN_INFERENCE_AUTH_HEADER !== undefined,
+    inferenceApiKeyEnv: normalizeInferenceApiKeyEnv(env.PERSONAL_PIN_INFERENCE_API_KEY_ENV),
+    inferenceApiKeyEnvExplicit: env.PERSONAL_PIN_INFERENCE_API_KEY_ENV !== undefined,
+    inferenceApiKeyFile: normalizeInferenceApiKeyFile(env.PERSONAL_PIN_INFERENCE_API_KEY_FILE),
+    inferenceApiKeyFileExplicit: env.PERSONAL_PIN_INFERENCE_API_KEY_FILE !== undefined,
+    allowPrivateInference: env.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+    modelsSync: false,
+    modelsClear: false,
+    modelsReplace: false,
+    modelsList: "",
+    modelsBehavesAs: "claude-sonnet-4-6",
+    modelsFilter: "",
+    modelsLimit: 25,
+    modelsSettingsPath: "",
     setupMode: "",
     setupRc: "",
     setupYes: false,
@@ -433,6 +864,62 @@ export function parseArgs(argv, env = process.env) {
     } else if (a === "--upstream-proxy-port" || a === "--llmtrim-port") {
       args.upstreamProxyPort = resolveUpstreamProxyPort(requireFlagValue(a, i), false);
       i += 1;
+    } else if (a === "--inference-url") {
+      args.inferenceUrl = requireFlagValue(a, i).trim();
+      args.inferenceUrlExplicit = true;
+      i += 1;
+    } else if (a === "--inference-model") {
+      args.inferenceModel = requireFlagValue(a, i).trim();
+      args.inferenceModelExplicit = true;
+      i += 1;
+    } else if (a === "--inference-auth-header") {
+      args.inferenceAuthHeader = normalizeInferenceAuthHeader(requireFlagValue(a, i));
+      args.inferenceAuthHeaderExplicit = true;
+      i += 1;
+    } else if (a === "--inference-api-key-env") {
+      args.inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(requireFlagValue(a, i));
+      args.inferenceApiKeyEnvExplicit = true;
+      i += 1;
+    } else if (a === "--inference-api-key-file") {
+      args.inferenceApiKeyFile = normalizeInferenceApiKeyFile(requireFlagValue(a, i));
+      args.inferenceApiKeyFileExplicit = true;
+      i += 1;
+    } else if (a === "--sync") {
+      args.modelsSync = true;
+    } else if (a === "--clear") {
+      args.modelsClear = true;
+    } else if (a === "--replace") {
+      args.modelsReplace = true;
+    } else if (a === "--models") {
+      args.modelsList = requireFlagValue(a, i).trim();
+      i += 1;
+    } else if (a === "--behaves-as") {
+      const val = requireFlagValue(a, i).trim();
+      if (!val || /[\x00-\x1f\x7f]/.test(val)) {
+        throw new Error("Invalid --behaves-as model name.");
+      }
+      args.modelsBehavesAs = val;
+      i += 1;
+    } else if (a === "--filter") {
+      args.modelsFilter = requireFlagValue(a, i).trim();
+      i += 1;
+    } else if (a === "--limit") {
+      const rawLimit = requireFlagValue(a, i).trim();
+      if (!/^\d+$/.test(rawLimit)) {
+        throw new Error(`Invalid --limit "${sanitizeText(rawLimit, 32)}". Expected positive integer.`);
+      }
+      const parsedLimit = Number(rawLimit);
+      if (!Number.isInteger(parsedLimit) || parsedLimit < 1) {
+        throw new Error(`Invalid --limit "${sanitizeText(rawLimit, 32)}". Expected positive integer.`);
+      }
+      args.modelsLimit = Math.min(100, parsedLimit);
+      i += 1;
+    } else if (a === "--settings") {
+      args.modelsSettingsPath = normalizeInferenceApiKeyFile(requireFlagValue(a, i));
+      if (!args.modelsSettingsPath) {
+        throw new Error("Invalid --settings path: value must be non-empty.");
+      }
+      i += 1;
     } else if (a === "--shell" || a === "--system" || a === "--print") {
       const mode = a.slice(2);
       if (args.setupMode && args.setupMode !== mode) {
@@ -475,8 +962,37 @@ export function parseArgs(argv, env = process.env) {
 
   args.pinArtifacts = isArtifactPinningEnabledForMode(args.artifactMode);
   args.artifactReadFallback = isReadFallbackMode(args.artifactMode);
+  if (args.inferenceUrl) {
+    parseInferenceEndpoint(args.inferenceUrl, {
+      proxyPort: args.port,
+      allowPrivate: args.allowPrivateInference,
+    });
+  }
+  if (args.inferenceModel) {
+    resolveInferenceModel("claude-sonnet-4-5", args.inferenceModel);
+  }
   if ((args.setupMode || args.setupRc || args.setupYes) && args.cmd !== "setup" && args.cmd !== "help") {
     throw new Error('Flags --shell, --system, --print, --rc, and --yes are only valid with "setup".');
+  }
+  const hasModelsFlag =
+    args.modelsSync ||
+    args.modelsClear ||
+    args.modelsReplace ||
+    args.modelsList !== "" ||
+    args.modelsBehavesAs !== "claude-sonnet-4-6" ||
+    args.modelsFilter !== "" ||
+    args.modelsLimit !== 25 ||
+    args.modelsSettingsPath !== "";
+  if (hasModelsFlag && args.cmd !== "models" && args.cmd !== "help") {
+    throw new Error(
+      'Flags --sync, --clear, --replace, --models, --behaves-as, --filter, --limit, and --settings are only valid with "models".',
+    );
+  }
+  if (args.modelsSync && args.modelsClear) {
+    throw new Error("Flags --sync and --clear are mutually exclusive.");
+  }
+  if (args.modelsReplace && !args.modelsSync) {
+    throw new Error("Flag --replace requires --sync.");
   }
   return args;
 }
@@ -1457,6 +1973,10 @@ export function classifyRoute(host, method, rawPath, cfg) {
   if (upperMethod === "POST" && (path === "/v1/messages" || path.startsWith("/v1/messages/"))) {
     return "inference";
   }
+  const hasCustomInference = Boolean(typeof cfg?.inferenceUrl === "string" && cfg.inferenceUrl.trim());
+  if (hasCustomInference && isReadMethod && (path === "/v1/models" || path.startsWith("/v1/models/"))) {
+    return "inference";
+  }
   if (isFilesApiPath(path)) {
     if (mode === "block") return "artifacts_blocked";
     if (mode === "read-only") return isReadMethod ? "pass" : "artifacts_blocked";
@@ -1681,6 +2201,75 @@ function stripHopByHopHeaders(headers, preserveTransferEncoding = false) {
   return out;
 }
 
+const CUSTOM_INFERENCE_STRIPPED_HEADERS = new Set([
+  "authorization",
+  "x-api-key",
+  "x-organization-uuid",
+  "x-trusted-device-token",
+  "x-anthropic-billing-header",
+  "cookie",
+  "host",
+]);
+
+/**
+ * Build sanitized headers for custom inference endpoints: strip Anthropic OAuth/session headers
+ * and oauth-* beta tokens, set target Host, and inject only the configured custom API key header.
+ */
+export function buildCustomInferenceHeaders(
+  incomingHeaders,
+  { endpoint, key = "", authHeader = "x-api-key", contentLength = null } = {},
+) {
+  const preserveTransferEncoding = contentLength === null;
+  const out = stripHopByHopHeaders(incomingHeaders, preserveTransferEncoding);
+  const betaValues = [];
+
+  for (const k of Object.keys(out)) {
+    const lower = k.toLowerCase();
+    if (CUSTOM_INFERENCE_STRIPPED_HEADERS.has(lower)) {
+      delete out[k];
+      continue;
+    }
+    if (!preserveTransferEncoding && (lower === "content-length" || lower === "transfer-encoding")) {
+      delete out[k];
+      continue;
+    }
+    if (lower === "anthropic-beta") {
+      const val = out[k];
+      if (Array.isArray(val)) betaValues.push(...val);
+      else if (typeof val === "string") betaValues.push(val);
+      delete out[k];
+    }
+  }
+
+  if (betaValues.length > 0) {
+    const filteredBeta = stripOauthBetaHeader(betaValues);
+    if (filteredBeta) {
+      out["anthropic-beta"] = filteredBeta;
+    }
+  }
+
+  if (endpoint?.host) {
+    out.host = endpoint.host;
+  }
+  if (key) {
+    if (authHeader === "bearer") {
+      out.authorization = `Bearer ${key}`;
+    } else {
+      out["x-api-key"] = key;
+    }
+  }
+  if (contentLength !== null) {
+    out["content-length"] = String(contentLength);
+  }
+  return out;
+}
+
+function isJsonContentType(headers) {
+  const ct = getHeaderValue(headers, "content-type").trim().toLowerCase();
+  if (!ct) return false;
+  return /^application\/(?:[a-z0-9.+-]+\+)?json(?:\s*;|$)/i.test(ct);
+}
+
 function sanitizeResponseHeaders(headers) {
   return stripHopByHopHeaders(headers, false);
 }
@@ -1894,24 +2483,32 @@ function parseIpv4Int(ip) {
   return val;
 }
 
-function isBlockedIpv4(ip) {
+function classifyIpv4(ip) {
   const n = parseIpv4Int(ip);
-  if (n === null) return true;
+  if (n === null) return "invalid";
   const b0 = (n >>> 24) & 0xff;
   const b1 = (n >>> 16) & 0xff;
   const b2 = (n >>> 8) & 0xff;
-  if (b0 === 0) return true; // 0.0.0.0/8 unspecified
-  if (b0 === 10) return true; // 10.0.0.0/8 RFC1918
-  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 CGNAT/Tailscale
-  if (b0 === 127) return true; // 127.0.0.0/8 loopback
-  if (b0 === 169 && b1 === 254) return true; // 169.254.0.0/16 link-local & cloud IMDS
-  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 RFC1918
-  if (b0 === 192 && b1 === 0 && b2 === 0) return true; // 192.0.0.0/24 IETF protocol assignments
-  if (b0 === 192 && b1 === 0 && b2 === 2) return true; // TEST-NET-1
-  if (b0 === 192 && b1 === 168) return true; // 192.168.0.0/16 RFC1918
-  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true; // 198.18.0.0/15 benchmarking
-  if (b0 >= 224) return true; // multicast & reserved
-  return false;
+  if (b0 === 0) return "unspecified"; // 0.0.0.0/8
+  if (b0 === 127) return "loopback"; // 127.0.0.0/8
+  if (b0 === 169 && b1 === 254) return "link_local"; // 169.254.0.0/16 link-local & cloud IMDS
+  if (b0 >= 224) return "multicast"; // multicast & reserved (224.0.0.0/4+)
+  if (b0 === 10 || (b0 === 172 && b1 >= 16 && b1 <= 31) || (b0 === 192 && b1 === 168)) {
+    return "private_rfc1918";
+  }
+  if (
+    (b0 === 100 && b1 >= 64 && b1 <= 127) || // 100.64.0.0/10 CGNAT/Tailscale
+    (b0 === 192 && b1 === 0 && b2 === 0) || // 192.0.0.0/24 IETF protocol assignments
+    (b0 === 192 && b1 === 0 && b2 === 2) || // TEST-NET-1
+    (b0 === 198 && (b1 === 18 || b1 === 19)) // 198.18.0.0/15 benchmarking
+  ) {
+    return "reserved";
+  }
+  return "public";
+}
+
+function isBlockedIpv4(ip) {
+  return classifyIpv4(ip) !== "public";
 }
 
 function parseIpv6Hextets(ip) {
@@ -1960,30 +2557,42 @@ function parseIpv6Hextets(ip) {
   return h.length === 8 ? h : null;
 }
 
-function isBlockedIpv6(ip) {
+function classifyIpv6(ip) {
   const groups = parseIpv6Hextets(ip);
-  if (!groups) return true;
+  if (!groups) return "invalid";
   const allZero = groups.every((g) => g === 0);
-  if (allZero) return true; // :: unspecified
+  if (allZero) return "unspecified"; // ::
   const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
-  if (isLoopback) return true; // ::1
+  if (isLoopback) return "loopback"; // ::1
   // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
   const isV4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
   const isV4Compat = groups.slice(0, 6).every((g) => g === 0);
   if (isV4Mapped || isV4Compat) {
     const v4 = `${(groups[6] >>> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >>> 8) & 0xff}.${groups[7] & 0xff}`;
-    return isBlockedIpv4(v4);
+    return classifyIpv4(v4);
   }
   // 6to4 2002::/16 embedding an IPv4 address
   if (groups[0] === 0x2002) {
     const v4 = `${(groups[1] >>> 8) & 0xff}.${groups[1] & 0xff}.${(groups[2] >>> 8) & 0xff}.${groups[2] & 0xff}`;
-    if (isBlockedIpv4(v4)) return true;
+    const v4Class = classifyIpv4(v4);
+    if (v4Class !== "public") return v4Class;
   }
-  if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-  if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
-  if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  return false;
+  if ((groups[0] & 0xfe00) === 0xfc00) return "private_ula"; // fc00::/7 ULA
+  if ((groups[0] & 0xffc0) === 0xfe80) return "link_local"; // fe80::/10 link-local
+  if ((groups[0] & 0xffc0) === 0xfec0) return "reserved"; // fec0::/10 deprecated site-local
+  if ((groups[0] & 0xff00) === 0xff00) return "multicast"; // ff00::/8 multicast
+  return "public";
+}
+
+function classifyIpAddress(ip) {
+  const bare = String(ip || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (net.isIPv4(bare)) return classifyIpv4(bare);
+  if (net.isIPv6(bare)) return classifyIpv6(bare);
+  return "invalid";
+}
+
+function isBlockedIpv6(ip) {
+  return classifyIpv6(ip) !== "public";
 }
 
 /** Check whether an IP literal or hostname belongs to loopback, link-local/IMDS, private, or ULA ranges. */
@@ -2021,8 +2630,49 @@ async function resolveSafeExternalAddress(targetHost, abortSignal = null) {
   return results[0];
 }
 
+function isAllowedCustomInferenceIp(ip, { isLoopback = false, allowPrivate = false } = {}) {
+  const ipClass = classifyIpAddress(ip);
+  if (isLoopback) {
+    return ipClass === "loopback";
+  }
+  if (ipClass === "public") return true;
+  if (allowPrivate && (ipClass === "private_rfc1918" || ipClass === "private_ula")) return true;
+  return false;
+}
+
+async function resolveSafeInferenceAddress(targetHost, opts = {}, abortSignal = null) {
+  const { isLoopback = false, allowPrivate = false, dnsLookupFn = dnsLookup } = opts;
+  const bare = String(targetHost || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!bare) throw new Error("blocked_connect_target");
+
+  if (net.isIP(bare)) {
+    if (!isAllowedCustomInferenceIp(bare, { isLoopback, allowPrivate })) {
+      throw new Error("blocked_connect_target");
+    }
+    return { address: bare, family: net.isIPv6(bare) ? 6 : 4 };
+  }
+
+  if (
+    !isLoopback &&
+    !allowPrivate &&
+    (bare === "localhost" || bare.endsWith(".localhost") || bare.endsWith(".local") || bare.endsWith(".internal"))
+  ) {
+    throw new Error("blocked_connect_target");
+  }
+
+  const results = await dnsLookupFn(bare, { all: true });
+  if (abortSignal?.aborted) throw new Error("aborted");
+  if (!results || results.length === 0) throw new Error("dns_lookup_empty");
+  for (const entry of results) {
+    if (!isAllowedCustomInferenceIp(entry.address, { isLoopback, allowPrivate })) {
+      throw new Error("blocked_connect_target");
+    }
+  }
+  return results[0];
+}
+
 function connectDirectTcp(targetHost, targetPort, opts = {}) {
-  const { abortSignal = null, verifyPublicIp = false } = opts;
+  const { abortSignal = null, verifyPublicIp = false, resolveAddressFn = null } = opts;
   return new Promise((resolveConn, rejectConn) => {
     if (abortSignal?.aborted) {
       rejectConn(new Error("aborted"));
@@ -2075,7 +2725,17 @@ function connectDirectTcp(targetHost, targetPort, opts = {}) {
       });
     };
 
-    if (verifyPublicIp) {
+    if (typeof resolveAddressFn === "function") {
+      resolveAddressFn(targetHost, abortSignal).then(
+        (resolved) => startConnect(resolved.address, resolved.family),
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          rejectConn(err);
+        },
+      );
+    } else if (verifyPublicIp) {
       resolveSafeExternalAddress(targetHost, abortSignal).then(
         (resolved) => startConnect(resolved.address, resolved.family),
         (err) => {
@@ -2181,61 +2841,95 @@ function connectUpstreamTunnel(
   });
 }
 
+function upgradeSocketToTls(socket, tlsOpts, abortSignal = null) {
+  return new Promise((resolveTls, rejectTls) => {
+    if (abortSignal?.aborted) {
+      socket.destroy();
+      rejectTls(new Error("aborted"));
+      return;
+    }
+
+    let tlsSettled = false;
+    const tlsSock = tls.connect({
+      socket,
+      ...tlsOpts,
+      ALPNProtocols: ["http/1.1"],
+    });
+    tlsSock.setTimeout(CONNECT_TIMEOUT_MS);
+
+    const fail = (err) => {
+      if (tlsSettled) return;
+      tlsSettled = true;
+      if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+      tlsSock.destroy();
+      rejectTls(err);
+    };
+    const onAbort = () => fail(new Error("aborted"));
+    if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+
+    const onTimeout = () => fail(new Error("upstream_tls_timeout"));
+    tlsSock.once("timeout", onTimeout);
+    tlsSock.once("error", fail);
+    tlsSock.once("secureConnect", () => {
+      if (tlsSettled) return;
+      if (abortSignal?.aborted) {
+        fail(new Error("aborted"));
+        return;
+      }
+      tlsSettled = true;
+      if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+      tlsSock.setNoDelay?.(true);
+      tlsSock.setTimeout(0);
+      tlsSock.removeListener("error", fail);
+      tlsSock.removeListener("timeout", onTimeout);
+      // Acknowledge peer FIN promptly on pooled sockets to avoid CLOSE-WAIT leakage.
+      tlsSock.once("end", () => {
+        if (!tlsSock.writableEnded && !tlsSock.destroyed) tlsSock.end();
+      });
+      resolveTls(tlsSock);
+    });
+  });
+}
+
 function connectUpstreamTlsSocket(connectSpec, servername, caList, abortSignal = null) {
   const { tcpHost, tcpPort, viaProxy, upstreamProxyPort, allowDirectFallback } = connectSpec;
   const opener = viaProxy
     ? connectUpstreamTunnel(tcpHost, tcpPort, upstreamProxyPort, { allowDirectFallback, abortSignal })
     : connectDirectTcp(tcpHost, tcpPort, { abortSignal });
 
+  return opener.then(({ socket }) =>
+    upgradeSocketToTls(socket, { servername, ca: caList }, abortSignal),
+  );
+}
+
+function connectCustomInferenceSocket(endpoint, opts = {}, abortSignal = null) {
+  const {
+    allowPrivate = false,
+    caList = [...tls.rootCertificates],
+    dnsLookupFn = dnsLookup,
+    upstreamHostMap = null,
+  } = opts;
+  const target = resolveUpstreamTarget(endpoint.hostname, endpoint.port, upstreamHostMap);
+  const opener = target.mapped
+    ? connectDirectTcp(target.host, target.port, { abortSignal })
+    : connectDirectTcp(endpoint.hostname, endpoint.port, {
+        abortSignal,
+        resolveAddressFn: (host, sig) =>
+          resolveSafeInferenceAddress(host, { isLoopback: endpoint.isLoopback, allowPrivate, dnsLookupFn }, sig),
+      });
+
   return opener.then(({ socket }) => {
-    return new Promise((resolveTls, rejectTls) => {
-      if (abortSignal?.aborted) {
-        socket.destroy();
-        rejectTls(new Error("aborted"));
-        return;
-      }
-
-      let tlsSettled = false;
-      const tlsSock = tls.connect({
-        socket,
-        servername,
-        ca: caList,
-        ALPNProtocols: ["http/1.1"],
-      });
-      tlsSock.setTimeout(CONNECT_TIMEOUT_MS);
-
-      const fail = (err) => {
-        if (tlsSettled) return;
-        tlsSettled = true;
-        if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
-        tlsSock.destroy();
-        rejectTls(err);
-      };
-      const onAbort = () => fail(new Error("aborted"));
-      if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
-
-      const onTimeout = () => fail(new Error("upstream_tls_timeout"));
-      tlsSock.once("timeout", onTimeout);
-      tlsSock.once("error", fail);
-      tlsSock.once("secureConnect", () => {
-        if (tlsSettled) return;
-        if (abortSignal?.aborted) {
-          fail(new Error("aborted"));
-          return;
-        }
-        tlsSettled = true;
-        if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
-        tlsSock.setNoDelay?.(true);
-        tlsSock.setTimeout(0);
-        tlsSock.removeListener("error", fail);
-        tlsSock.removeListener("timeout", onTimeout);
-        // Acknowledge peer FIN promptly on pooled sockets to avoid CLOSE-WAIT leakage.
-        tlsSock.once("end", () => {
-          if (!tlsSock.writableEnded && !tlsSock.destroyed) tlsSock.end();
-        });
-        resolveTls(tlsSock);
-      });
-    });
+    if (endpoint.protocol !== "https:") {
+      return socket;
+    }
+    const tlsTargetHost = target.mapped ? target.servername : endpoint.hostname;
+    const tlsOpts = {
+      ca: caList,
+      rejectUnauthorized: true,
+      host: tlsTargetHost,
+      ...(net.isIP(tlsTargetHost) ? {} : { servername: tlsTargetHost }),
+    };
+    return upgradeSocketToTls(socket, tlsOpts, abortSignal);
   });
 }
 
@@ -2356,6 +3050,11 @@ export async function createPinServer(cfg, deps = {}) {
     email: "",
     pinRc: true,
     upstreamDirect: true,
+    inferenceUrl: "",
+    inferenceModel: "",
+    inferenceAuthHeader: "x-api-key",
+    inferenceApiKeyEnv: DEFAULT_INFERENCE_API_KEY_ENV,
+    inferenceApiKeyFile: "",
     ...cfg,
   };
   assertValidAccountName(String(liveCfg.account || "default").trim(), "account");
@@ -2373,11 +3072,46 @@ export async function createPinServer(cfg, deps = {}) {
     if (!liveCfg.emailExplicit && saved.email !== undefined) {
       liveCfg.email = saved.email;
     }
+    if (!liveCfg.inferenceUrlExplicit && saved.inferenceUrl !== undefined) {
+      liveCfg.inferenceUrl = saved.inferenceUrl;
+    }
+    if (!liveCfg.inferenceModelExplicit && saved.inferenceModel !== undefined) {
+      liveCfg.inferenceModel = saved.inferenceModel;
+    }
+    if (!liveCfg.inferenceAuthHeaderExplicit && saved.inferenceAuthHeader !== undefined) {
+      liveCfg.inferenceAuthHeader = saved.inferenceAuthHeader;
+    }
+    if (!liveCfg.inferenceApiKeyEnvExplicit && saved.inferenceApiKeyEnv !== undefined) {
+      liveCfg.inferenceApiKeyEnv = saved.inferenceApiKeyEnv;
+    }
+    if (!liveCfg.inferenceApiKeyFileExplicit && saved.inferenceApiKeyFile !== undefined) {
+      liveCfg.inferenceApiKeyFile = saved.inferenceApiKeyFile;
+    }
   }
   const initialMode = resolveEffectiveArtifactMode(liveCfg);
   liveCfg.artifactMode = initialMode;
   liveCfg.pinArtifacts = isArtifactPinningEnabledForMode(initialMode);
   liveCfg.artifactReadFallback = isReadFallbackMode(initialMode);
+
+  const envObj = deps.env || process.env;
+  const allowPrivateInference = Boolean(
+    liveCfg.allowPrivateInference || envObj.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+  );
+  liveCfg.allowPrivateInference = allowPrivateInference;
+  liveCfg.inferenceAuthHeader = normalizeInferenceAuthHeader(liveCfg.inferenceAuthHeader);
+  liveCfg.inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(liveCfg.inferenceApiKeyEnv);
+  liveCfg.inferenceApiKeyFile = normalizeInferenceApiKeyFile(liveCfg.inferenceApiKeyFile);
+  liveCfg.inferenceModel = typeof liveCfg.inferenceModel === "string" ? liveCfg.inferenceModel.trim() : "";
+  if (liveCfg.inferenceModel) {
+    resolveInferenceModel("claude-sonnet-4-5", liveCfg.inferenceModel);
+  }
+  const customInferenceEndpoint = parseInferenceEndpoint(liveCfg.inferenceUrl || "", {
+    proxyPort: liveCfg.port,
+    allowPrivate: allowPrivateInference,
+  });
+  liveCfg.inferenceUrl = customInferenceEndpoint
+    ? `${customInferenceEndpoint.origin}${customInferenceEndpoint.pathname === "/" ? "" : customInferenceEndpoint.pathname.replace(/\/+$/, "")}`
+    : "";
 
   const apiLeaf = ensureLeafCertForHost("api.anthropic.com", certDir, caCertPath, caKeyPath);
   const mcpLeaf = ensureLeafCertForHost("mcp-proxy.anthropic.com", certDir, caCertPath, caKeyPath);
@@ -2392,6 +3126,8 @@ export async function createPinServer(cfg, deps = {}) {
   if (ca.source === "custom" && upstreamProxyPort > 0 && existsSync(caCertPath)) {
     caList.push(readFileSync(caCertPath, "utf8"));
   }
+  const customInferenceCaList = [...tls.rootCertificates];
+  if (deps.upstreamCaCert) customInferenceCaList.push(deps.upstreamCaCert);
 
   const stats = {
     startedAt: new Date().toISOString(),
@@ -2403,7 +3139,16 @@ export async function createPinServer(cfg, deps = {}) {
     pinRc: liveCfg.pinRc,
     artifactReadFallbackEnabled: liveCfg.artifactReadFallback,
     upstreamDirect: liveCfg.upstreamDirect !== false,
-    counts: { inference: 0, artifacts: 0, artifacts_read: 0, artifacts_blocked: 0, rc: 0, rc_worker: 0, pass: 0 },
+    counts: {
+      inference: 0,
+      inference_custom: 0,
+      artifacts: 0,
+      artifacts_read: 0,
+      artifacts_blocked: 0,
+      rc: 0,
+      rc_worker: 0,
+      pass: 0,
+    },
     artifactReadFallback: {
       attempts: 0,
       hits: 0,
@@ -2534,8 +3279,8 @@ export async function createPinServer(cfg, deps = {}) {
   // Ensure initial primary store exists immediately
   getAuthStore(liveCfg.account);
 
-  function createUpstreamAgent(useDirect) {
-    const agent = new https.Agent({
+  function createManagedAgent(BaseAgent, createConnPromise) {
+    const agent = new BaseAgent({
       keepAlive: true,
       maxSockets: MAX_UPSTREAM_SOCKETS,
       maxFreeSockets: 32,
@@ -2589,10 +3334,28 @@ export async function createPinServer(cfg, deps = {}) {
         callback(new Error("aborted"));
         return undefined;
       }
+      createConnPromise(options, ac, isAborted).then(
+        (sock) => {
+          if (isAborted()) {
+            if (!sock.destroyed) sock.destroy();
+            callback(new Error("aborted"));
+            return;
+          }
+          callback(null, sock);
+        },
+        (err) => callback(err),
+      );
+      return undefined;
+    };
+    return agent;
+  }
+
+  function createUpstreamAgent(useDirect) {
+    return createManagedAgent(https.Agent, (options, ac) => {
       const rawHost = options.servername || options.host || "api.anthropic.com";
       const rawPort = Number(options.port || 443);
       const target = resolveUpstreamTarget(rawHost, rawPort, upstreamHostMap);
-      connectUpstreamTlsSocket(
+      return connectUpstreamTlsSocket(
         {
           tcpHost: target.host,
           tcpPort: target.port,
@@ -2603,24 +3366,29 @@ export async function createPinServer(cfg, deps = {}) {
         target.servername,
         caList,
         ac.signal,
-      ).then(
-        (tlsSock) => {
-          if (isAborted()) {
-            if (!tlsSock.destroyed) tlsSock.destroy();
-            callback(new Error("aborted"));
-            return;
-          }
-          callback(null, tlsSock);
-        },
-        (err) => callback(err),
       );
-      return undefined;
-    };
-    return agent;
+    });
   }
 
   const directUpstreamAgent = createUpstreamAgent(true);
   const proxiedUpstreamAgent = createUpstreamAgent(false);
+  const customInferenceDnsLookup = typeof deps.dnsLookupFn === "function" ? deps.dnsLookupFn : dnsLookup;
+  const customInferenceAgent = customInferenceEndpoint
+    ? createManagedAgent(
+        customInferenceEndpoint.protocol === "https:" ? https.Agent : http.Agent,
+        (_options, ac) =>
+          connectCustomInferenceSocket(
+            customInferenceEndpoint,
+            {
+              allowPrivate: allowPrivateInference,
+              caList: customInferenceCaList,
+              dnsLookupFn: customInferenceDnsLookup,
+              upstreamHostMap,
+            },
+            ac.signal,
+          ),
+      )
+    : null;
 
   function countPool(agent) {
     const countMap = (map) => Object.values(map).reduce((acc, list) => acc + list.length, 0);
@@ -2711,11 +3479,19 @@ export async function createPinServer(cfg, deps = {}) {
     return value;
   }
 
+  function getCustomInferenceKeyInfo() {
+    if (!customInferenceEndpoint) {
+      return { key: "", source: "none" };
+    }
+    return loadInferenceApiKey(liveCfg, deps.env || process.env);
+  }
+
   function buildHealthSnapshot() {
     const activeStore = getAuthStore(liveCfg.account);
     const disk = activeStore.readDiskAuth(liveCfg.account);
     const cached = activeStore.getCachedSnapshot();
     const { caTrustedInEnv, caTrustedInOs, caTrusted } = getCachedCaTrust();
+    const keyInfo = getCustomInferenceKeyInfo();
     return {
       ok: true,
       pid: process.pid,
@@ -2733,6 +3509,21 @@ export async function createPinServer(cfg, deps = {}) {
       caTrustedInOs,
       upstreamProxyPort,
       llmtrimPort: upstreamProxyPort,
+      inferenceUrl: liveCfg.inferenceUrl,
+      inferenceModel: liveCfg.inferenceModel,
+      inferenceAuthHeader: liveCfg.inferenceAuthHeader,
+      inferenceApiKeyEnv: liveCfg.inferenceApiKeyEnv,
+      inferenceApiKeyFile: liveCfg.inferenceApiKeyFile,
+      allowPrivateInference,
+      inferenceCustom: {
+        enabled: Boolean(customInferenceEndpoint),
+        origin: customInferenceEndpoint ? customInferenceEndpoint.origin : "",
+        host: customInferenceEndpoint ? customInferenceEndpoint.host : "",
+        model: liveCfg.inferenceModel,
+        authHeader: liveCfg.inferenceAuthHeader,
+        keyConfigured: customInferenceEndpoint ? Boolean(keyInfo.key) : false,
+        keySource: customInferenceEndpoint ? keyInfo.source : "none",
+      },
       logFile,
     };
   }
@@ -2875,14 +3666,214 @@ export async function createPinServer(cfg, deps = {}) {
           return;
         }
 
+        const contentLenRaw = getHeaderValue(req.headers, "content-length").trim();
+        const contentLen = contentLenRaw ? Number(contentLenRaw) : 0;
+
+        if (kind === "inference" && customInferenceEndpoint) {
+          stats.counts.inference_custom = (stats.counts.inference_custom || 0) + 1;
+
+          const sendCustomError = (statusCode, errorType, message, closeConn = false) => {
+            finished = true;
+            if (isResponseClosed() || res.headersSent) return;
+            const hdrs = { "Content-Type": "application/json" };
+            if (closeConn) hdrs.Connection = "close";
+            res.writeHead(statusCode, hdrs);
+            res.end(JSON.stringify({ type: "error", error: { type: errorType, message } }));
+          };
+
+          const keyInfo = getCustomInferenceKeyInfo();
+          if (keyInfo.source === "error") {
+            logFn(sanitizeText(`custom_inference_key_error host=${customInferenceEndpoint.host} err=${keyInfo.error || "key_error"}`, 300));
+            sendCustomError(503, "configuration_error", keyInfo.error || "Custom inference API key could not be loaded.");
+            return;
+          }
+          if (!keyInfo.key && !customInferenceEndpoint.isLoopback) {
+            logFn(sanitizeText(`custom_inference_missing_key host=${customInferenceEndpoint.host}`, 300));
+            sendCustomError(
+              503,
+              "configuration_error",
+              `Custom inference API key is required for ${customInferenceEndpoint.host}.`,
+            );
+            return;
+          }
+
+          let bufferedBody = null;
+          const shouldRewriteModel =
+            method === "POST" && Boolean(liveCfg.inferenceModel) && isJsonContentType(req.headers);
+
+          if (shouldRewriteModel) {
+            if (
+              contentLenRaw !== "" &&
+              (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_CUSTOM_INFERENCE_BODY_BYTES)
+            ) {
+              sendCustomError(413, "request_too_large", "Inference request body exceeds 16 MB limit.", true);
+              return;
+            }
+            const customBodyPlan = await readBoundedBody(req, MAX_CUSTOM_INFERENCE_BODY_BYTES, res);
+            if (!customBodyPlan.ok || isResponseClosed()) return;
+            if (!customBodyPlan.buffered) {
+              sendCustomError(413, "request_too_large", "Inference request body exceeds 16 MB limit.", true);
+              return;
+            }
+            let parsedPayload;
+            try {
+              parsedPayload = JSON.parse(customBodyPlan.body.toString("utf8"));
+            } catch {
+              sendCustomError(400, "invalid_request_error", "Invalid JSON inference request body.");
+              return;
+            }
+            if (!parsedPayload || typeof parsedPayload !== "object" || Array.isArray(parsedPayload)) {
+              sendCustomError(400, "invalid_request_error", "Inference request body must be a JSON object.");
+              return;
+            }
+            const rewrittenModel = resolveInferenceModel(parsedPayload.model, liveCfg.inferenceModel);
+            if (typeof rewrittenModel === "string" && rewrittenModel) {
+              parsedPayload.model = rewrittenModel;
+            }
+            bufferedBody = Buffer.from(JSON.stringify(parsedPayload), "utf8");
+          }
+
+          const targetPath = joinInferenceTargetPath(customInferenceEndpoint.pathname, path);
+          const customHeaders = buildCustomInferenceHeaders(req.headers, {
+            endpoint: customInferenceEndpoint,
+            key: keyInfo.key,
+            authHeader: liveCfg.inferenceAuthHeader,
+            contentLength: bufferedBody ? bufferedBody.length : null,
+          });
+          const transport = customInferenceEndpoint.protocol === "https:" ? https : http;
+
+          await new Promise((resolveCustom) => {
+            if (isResponseClosed() || res.headersSent) {
+              resolveCustom();
+              return;
+            }
+            let reqSettled = false;
+            let upstreamResRef = null;
+            const settle = () => {
+              if (reqSettled) return;
+              reqSettled = true;
+              res.removeListener("error", onResError);
+              resolveCustom();
+            };
+            const onResError = () => {
+              clientAborted = true;
+              if (upstreamResRef && !upstreamResRef.destroyed) upstreamResRef.destroy();
+              if (!upstreamReq.destroyed) upstreamReq.destroy();
+              settle();
+            };
+            res.on("error", onResError);
+
+            const upstreamReq = transport.request(
+              {
+                hostname: customInferenceEndpoint.hostname,
+                port: customInferenceEndpoint.port,
+                path: targetPath,
+                method,
+                headers: customHeaders,
+                agent: customInferenceAgent,
+                noDelay: true,
+              },
+              (upstreamRes) => {
+                upstreamResRef = upstreamRes;
+                if (isResponseClosed() || res.headersSent) {
+                  upstreamRes.destroy();
+                  settle();
+                  return;
+                }
+                const statusCode = upstreamRes.statusCode || 502;
+                const respCt = String(upstreamRes.headers["content-type"] || "").toLowerCase();
+                if (respCt.includes("text/event-stream")) {
+                  upstreamReq.setTimeout(0);
+                }
+                res.writeHead(statusCode, sanitizeResponseHeaders(upstreamRes.headers));
+                upstreamRes.once("end", () => {
+                  finished = true;
+                  settle();
+                });
+                upstreamRes.once("error", () => {
+                  finished = true;
+                  if (!res.destroyed) res.destroy();
+                  settle();
+                });
+                upstreamRes.once("close", () => {
+                  if (reqSettled) return;
+                  finished = true;
+                  if (upstreamRes.complete) {
+                    if (!res.writableEnded && !res.destroyed) res.end();
+                  } else if (!res.destroyed) {
+                    res.destroy();
+                  }
+                  settle();
+                });
+                upstreamRes.pipe(res);
+              },
+            );
+
+            currentUpstreamReq = upstreamReq;
+            if (!sse) {
+              upstreamReq.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+                upstreamReq.destroy(new Error("personal_pin_custom_inference_timeout"));
+              });
+            } else {
+              upstreamReq.setTimeout(0);
+            }
+
+            const cleanupReqPipe = () => {
+              if (bufferedBody === null) {
+                try {
+                  req.unpipe(upstreamReq);
+                } catch {}
+                if (!req.destroyed) req.pause();
+              }
+            };
+
+            upstreamReq.on("error", (err) => {
+              cleanupReqPipe();
+              if (currentUpstreamReq !== upstreamReq) {
+                settle();
+                return;
+              }
+              if (err?.message === "blocked_connect_target") {
+                sendCustomError(
+                  403,
+                  "forbidden_error",
+                  "Custom inference endpoint resolved to a blocked IP address.",
+                  true,
+                );
+              } else {
+                sendCustomError(502, "api_error", sanitizeText(String(err?.message || err), 200), true);
+              }
+              settle();
+            });
+            upstreamReq.once("close", () => {
+              if (!reqSettled && !upstreamResRef) {
+                cleanupReqPipe();
+                if (currentUpstreamReq === upstreamReq) {
+                  sendCustomError(502, "api_error", "Custom inference upstream connection closed.", true);
+                }
+                settle();
+              }
+            });
+
+            if (bufferedBody !== null) {
+              upstreamReq.end(bufferedBody);
+            } else {
+              writePrefixThenPipe(
+                req,
+                upstreamReq,
+                [],
+                () => reqSettled || isResponseClosed() || upstreamReq.destroyed,
+              );
+            }
+          });
+          return;
+        }
+
         const readFallbackEnabled = isReadFallbackMode(reqMode);
         const isArtifactReadRoute = kind === "artifacts_read";
         const isArtifactRpcPostRoute =
           kind === "artifacts" && method === "POST" && isArtifactsMcpRpcPath(host, cleanPath);
         const couldUseReadFallback = readFallbackEnabled && (isArtifactReadRoute || isArtifactRpcPostRoute);
-
-        const contentLenRaw = getHeaderValue(req.headers, "content-length").trim();
-        const contentLen = contentLenRaw ? Number(contentLenRaw) : 0;
 
         let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
         let bodyPreBuffered = false;
@@ -3797,12 +4788,19 @@ export async function createPinServer(cfg, deps = {}) {
     });
   });
 
+  const boundPort = actualPort();
+  if (customInferenceEndpoint && customInferenceEndpoint.isLoopback && customInferenceEndpoint.port === boundPort) {
+    await close();
+    throw new Error(`Invalid inference URL: cannot point to the personal-pin proxy port (${boundPort}).`);
+  }
+
   async function close() {
     for (const sock of activeSockets) {
       if (!sock.destroyed) sock.destroy();
     }
     directUpstreamAgent.destroy();
     proxiedUpstreamAgent.destroy();
+    if (customInferenceAgent) customInferenceAgent.destroy();
     mitmHttpsServer.closeAllConnections?.();
     proxyServer.closeAllConnections?.();
     await Promise.all([
@@ -3840,6 +4838,21 @@ function mergeSavedConfig(cfg, configFile = CONFIG_FILE) {
   }
   if (!merged.emailExplicit && saved.email !== undefined) {
     merged.email = saved.email;
+  }
+  if (!merged.inferenceUrlExplicit && saved.inferenceUrl !== undefined) {
+    merged.inferenceUrl = saved.inferenceUrl;
+  }
+  if (!merged.inferenceModelExplicit && saved.inferenceModel !== undefined) {
+    merged.inferenceModel = saved.inferenceModel;
+  }
+  if (!merged.inferenceAuthHeaderExplicit && saved.inferenceAuthHeader !== undefined) {
+    merged.inferenceAuthHeader = saved.inferenceAuthHeader;
+  }
+  if (!merged.inferenceApiKeyEnvExplicit && saved.inferenceApiKeyEnv !== undefined) {
+    merged.inferenceApiKeyEnv = saved.inferenceApiKeyEnv;
+  }
+  if (!merged.inferenceApiKeyFileExplicit && saved.inferenceApiKeyFile !== undefined) {
+    merged.inferenceApiKeyFile = saved.inferenceApiKeyFile;
   }
   merged.artifactMode = resolveEffectiveArtifactMode(merged);
   merged.pinArtifacts = isArtifactPinningEnabledForMode(merged.artifactMode);
@@ -3968,6 +4981,35 @@ function cleanupDaemonFiles(pidFile = PID_FILE, tokenFile = TOKEN_FILE) {
   } catch {}
 }
 
+function hasInferenceConfigChanged(cfg, configFile) {
+  if (!configFile) return false;
+  const saved = loadPersistedConfig(configFile);
+  const normUrl = normalizeInferenceUrlForCompare(cfg.inferenceUrl || "", cfg.port, true);
+  const savedUrl = normalizeInferenceUrlForCompare(saved.inferenceUrl || "", cfg.port, true);
+  if (normUrl !== savedUrl) return true;
+  if (String(cfg.inferenceModel || "").trim() !== String(saved.inferenceModel || "").trim()) return true;
+  if (normalizeInferenceAuthHeader(cfg.inferenceAuthHeader) !== normalizeInferenceAuthHeader(saved.inferenceAuthHeader)) {
+    return true;
+  }
+  if (normalizeInferenceApiKeyEnv(cfg.inferenceApiKeyEnv) !== normalizeInferenceApiKeyEnv(saved.inferenceApiKeyEnv)) {
+    return true;
+  }
+  if (normalizeInferenceApiKeyFile(cfg.inferenceApiKeyFile) !== normalizeInferenceApiKeyFile(saved.inferenceApiKeyFile)) {
+    return true;
+  }
+  return false;
+}
+
+function hasAnyExplicitInferenceFlag(cfg) {
+  return Boolean(
+    cfg?.inferenceUrlExplicit ||
+      cfg?.inferenceModelExplicit ||
+      cfg?.inferenceAuthHeaderExplicit ||
+      cfg?.inferenceApiKeyEnvExplicit ||
+      cfg?.inferenceApiKeyFileExplicit,
+  );
+}
+
 async function runServer(cfg) {
   assertNotSymlink(STATE_DIR, "state dir");
   mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
@@ -3976,6 +5018,10 @@ async function runServer(cfg) {
   const controlToken = randomBytes(32).toString("hex");
   const server = await createPinServer(cfg, { controlToken });
 
+  if (hasAnyExplicitInferenceFlag(cfg) && hasInferenceConfigChanged(server.liveCfg, CONFIG_FILE)) {
+    savePersistedConfig(server.liveCfg, CONFIG_FILE);
+  }
+
   writeFileAtomic(PID_FILE, `${process.pid}\n`, 0o600);
   writeFileAtomic(
     TOKEN_FILE,
@@ -3983,8 +5029,11 @@ async function runServer(cfg) {
     0o600,
   );
 
+  const customHostLabel = server.liveCfg.inferenceUrl
+    ? sanitizeText(parseInferenceEndpoint(server.liveCfg.inferenceUrl, { allowPrivate: true })?.host || "on", 120)
+    : "off";
   appendLog(
-    `daemon_started pid=${process.pid} port=${server.port} account=${server.liveCfg.account} artifactMode=${server.liveCfg.artifactMode} upstreamDirect=${server.liveCfg.upstreamDirect !== false}`,
+    `daemon_started pid=${process.pid} port=${server.port} account=${server.liveCfg.account} artifactMode=${server.liveCfg.artifactMode} upstreamDirect=${server.liveCfg.upstreamDirect !== false} customInference=${customHostLabel}`,
   );
 
   let shuttingDown = false;
@@ -4146,6 +5195,24 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
   const callerEnv = opts.env || process.env;
   try {
     const effectiveCfg = mergeSavedConfig(cfg, configFile);
+    const allowPrivateEffective = Boolean(
+      effectiveCfg.allowPrivateInference || callerEnv.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+    );
+    effectiveCfg.allowPrivateInference = allowPrivateEffective;
+    effectiveCfg.inferenceAuthHeader = normalizeInferenceAuthHeader(effectiveCfg.inferenceAuthHeader);
+    effectiveCfg.inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(effectiveCfg.inferenceApiKeyEnv);
+    effectiveCfg.inferenceApiKeyFile = normalizeInferenceApiKeyFile(effectiveCfg.inferenceApiKeyFile);
+    effectiveCfg.inferenceModel = typeof effectiveCfg.inferenceModel === "string" ? effectiveCfg.inferenceModel.trim() : "";
+    if (effectiveCfg.inferenceModel) {
+      resolveInferenceModel("claude-sonnet-4-5", effectiveCfg.inferenceModel);
+    }
+    const desiredInferenceUrl = normalizeInferenceUrlForCompare(
+      effectiveCfg.inferenceUrl || "",
+      effectiveCfg.port,
+      allowPrivateEffective,
+    );
+    effectiveCfg.inferenceUrl = desiredInferenceUrl;
+
     const tokenInfo = readControlTokenFile(tokenFile);
     const probe = await probeDaemonHealth(effectiveCfg.port, tokenInfo?.token || "", 400);
 
@@ -4159,8 +5226,46 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
       const current = probe.health;
       const desiredUpstreamPort = effectiveCfg.upstreamProxyPort ?? 0;
       const currentUpstreamPort = current.upstreamProxyPort ?? current.llmtrimPort ?? 0;
-      if (desiredUpstreamPort !== currentUpstreamPort) {
-        // Transport proxy port requires daemon restart to take effect.
+      const currentInferenceUrl = (() => {
+        try {
+          const rawCur =
+            current.inferenceUrl !== undefined
+              ? current.inferenceUrl
+              : current.inferenceCustom?.enabled
+                ? current.inferenceCustom?.origin || ""
+                : "";
+          return normalizeInferenceUrlForCompare(rawCur, effectiveCfg.port, true);
+        } catch {
+          return String(current.inferenceUrl || "");
+        }
+      })();
+      const currentInferenceModel = String(current.inferenceModel ?? current.inferenceCustom?.model ?? "").trim();
+      const currentInferenceAuthHeader = normalizeInferenceAuthHeader(
+        current.inferenceAuthHeader ?? current.inferenceCustom?.authHeader ?? "x-api-key",
+      );
+      const currentInferenceKeyEnv = normalizeInferenceApiKeyEnv(
+        current.inferenceApiKeyEnv ?? DEFAULT_INFERENCE_API_KEY_ENV,
+      );
+      const currentInferenceKeyFile = normalizeInferenceApiKeyFile(current.inferenceApiKeyFile ?? "");
+      const currentAllowPrivate = Boolean(current.allowPrivateInference);
+
+      const envKeyBecameAvailable =
+        desiredInferenceUrl !== "" &&
+        !effectiveCfg.inferenceApiKeyFile &&
+        current.inferenceCustom?.keySource === "none" &&
+        loadInferenceApiKey(effectiveCfg, callerEnv).source === "env";
+
+      const inferenceChanged =
+        desiredInferenceUrl !== currentInferenceUrl ||
+        effectiveCfg.inferenceModel !== currentInferenceModel ||
+        effectiveCfg.inferenceAuthHeader !== currentInferenceAuthHeader ||
+        effectiveCfg.inferenceApiKeyEnv !== currentInferenceKeyEnv ||
+        effectiveCfg.inferenceApiKeyFile !== currentInferenceKeyFile ||
+        allowPrivateEffective !== currentAllowPrivate ||
+        envKeyBecameAvailable;
+
+      if (desiredUpstreamPort !== currentUpstreamPort || inferenceChanged) {
+        // Transport proxy port and custom inference config require daemon restart to take effect.
         forceRestart = true;
       } else {
         const patch = {};
@@ -4186,7 +5291,13 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
               `Failed to apply config update to running daemon: ${sanitizeText(updated?.error || "no_response", 120)}`,
             );
           }
+          if (hasAnyExplicitInferenceFlag(effectiveCfg) && hasInferenceConfigChanged(effectiveCfg, configFile)) {
+            savePersistedConfig(effectiveCfg, configFile);
+          }
           return mergeCallerCaTrust(updated, callerEnv);
+        }
+        if (hasAnyExplicitInferenceFlag(effectiveCfg) && hasInferenceConfigChanged(effectiveCfg, configFile)) {
+          savePersistedConfig(effectiveCfg, configFile);
         }
         return mergeCallerCaTrust(current, callerEnv);
       }
@@ -4218,7 +5329,14 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
     }
 
     const scriptPath = opts.scriptPath || fileURLToPath(import.meta.url);
-    const childEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
+    const childEnv = {
+      ...process.env,
+      ...(opts.env || {}),
+      NODE_NO_WARNINGS: "1",
+    };
+    if (effectiveCfg.allowPrivateInference) {
+      childEnv.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE = "1";
+    }
     for (const k of [
       "HTTP_PROXY",
       "HTTPS_PROXY",
@@ -4254,6 +5372,27 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
     if (effectiveCfg.artifactModeExplicit || effectiveCfg.artifactMode !== "all-to-one") {
       spawnArgs.push("--artifact-mode", effectiveCfg.artifactMode);
     }
+    if (effectiveCfg.inferenceUrlExplicit || effectiveCfg.inferenceUrl) {
+      spawnArgs.push("--inference-url", effectiveCfg.inferenceUrl || "");
+    }
+    if (effectiveCfg.inferenceModelExplicit || effectiveCfg.inferenceModel) {
+      spawnArgs.push("--inference-model", effectiveCfg.inferenceModel || "");
+    }
+    if (
+      effectiveCfg.inferenceAuthHeaderExplicit ||
+      (effectiveCfg.inferenceAuthHeader && effectiveCfg.inferenceAuthHeader !== "x-api-key")
+    ) {
+      spawnArgs.push("--inference-auth-header", effectiveCfg.inferenceAuthHeader || "x-api-key");
+    }
+    if (
+      effectiveCfg.inferenceApiKeyEnvExplicit ||
+      (effectiveCfg.inferenceApiKeyEnv && effectiveCfg.inferenceApiKeyEnv !== DEFAULT_INFERENCE_API_KEY_ENV)
+    ) {
+      spawnArgs.push("--inference-api-key-env", effectiveCfg.inferenceApiKeyEnv || DEFAULT_INFERENCE_API_KEY_ENV);
+    }
+    if (effectiveCfg.inferenceApiKeyFileExplicit || effectiveCfg.inferenceApiKeyFile) {
+      spawnArgs.push("--inference-api-key-file", effectiveCfg.inferenceApiKeyFile || "");
+    }
 
     const child = spawn(process.execPath, spawnArgs, {
       detached: true,
@@ -4271,7 +5410,12 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
       const newToken = readControlTokenFile(tokenFile);
       if (newToken && newToken.port === effectiveCfg.port) {
         const res = await probeDaemonHealth(effectiveCfg.port, newToken.token, 300);
-        if (res.status === "ok") return mergeCallerCaTrust(res.health, callerEnv);
+        if (res.status === "ok") {
+          if (hasAnyExplicitInferenceFlag(effectiveCfg) && hasInferenceConfigChanged(effectiveCfg, configFile)) {
+            savePersistedConfig(effectiveCfg, configFile);
+          }
+          return mergeCallerCaTrust(res.health, callerEnv);
+        }
       }
       if (childExited) break;
     }
@@ -4316,13 +5460,31 @@ export function formatStatus(health, cfg) {
   const emailLabel = safeEmail ? ` (${safeEmail})` : "";
   const safeCaPath = health.caCertPath ? sanitizeText(health.caCertPath, 260) : "";
 
+  const ic = health.inferenceCustom && typeof health.inferenceCustom === "object" ? health.inferenceCustom : null;
+  const customEnabled = Boolean(ic?.enabled);
+  const customCount = health.counts?.inference_custom ?? 0;
+  const counterSuffix = customEnabled || customCount > 0 ? ` | inference_custom=${customCount}` : "";
+
   const lines = [
     `[personal-pin] ACTIVE (PID ${health.pid}) on http://127.0.0.1:${health.port} -> ${upstreamLabel}`,
     `  Pinned account (Artifacts + /rc): ${safeAccount}${emailLabel}`,
     `  Credentials: ${health.credsExists ? "OK" : "MISSING"} (disk: ${health.tokenExpiresAt || "n/a"} | cache: ${health.cachedTokenExpiresAt || "n/a"} | orgPin: ${health.organizationPinned ? "ON" : "OFF"})`,
     `  Artifact mode: ${mode} | Pin Artifacts/Docs: ${health.pinArtifacts ? "ON" : "OFF"} | Read Fallback: ${readFallbackEnabled ? "ON" : "OFF"} | Pin Remote Control (/rc): ${health.pinRc ? "ON" : "OFF"}`,
-    `  Counters: inference=${health.counts?.inference ?? 0} | artifacts=${health.counts?.artifacts ?? 0} | artifacts_read=${health.counts?.artifacts_read ?? 0} | artifacts_blocked=${health.counts?.artifacts_blocked ?? 0} | rc=${health.counts?.rc ?? 0} | rc_worker=${health.counts?.rc_worker ?? 0} | pass=${health.counts?.pass ?? 0}`,
+    `  Counters: inference=${health.counts?.inference ?? 0}${counterSuffix} | artifacts=${health.counts?.artifacts ?? 0} | artifacts_read=${health.counts?.artifacts_read ?? 0} | artifacts_blocked=${health.counts?.artifacts_blocked ?? 0} | rc=${health.counts?.rc ?? 0} | rc_worker=${health.counts?.rc_worker ?? 0} | pass=${health.counts?.pass ?? 0}`,
   ];
+  if (customEnabled) {
+    const icHost = sanitizeText(ic.host || ic.origin || "custom", 120);
+    const icModel = ic.model ? ` | model=${sanitizeText(ic.model, 120)}` : "";
+    const icAuth = sanitizeText(ic.authHeader || "x-api-key", 24);
+    const icKey = ic.keyConfigured
+      ? `OK (${sanitizeText(ic.keySource || "env", 16)})`
+      : ic.keySource === "error"
+        ? "ERROR (check key file/env)"
+        : "MISSING";
+    lines.push(
+      `  Custom inference: ${icHost}${icModel} | auth=${icAuth} | key=${icKey} | requests=${customCount}`,
+    );
+  }
   if (rf) {
     const lastSuffix = rf.lastAccount
       ? ` | last=${sanitizeText(rf.lastAccount, 64)} (${sanitizeText(rf.lastPath, 200)})`
@@ -4376,7 +5538,7 @@ function formatModeUsage(currentMode, email, account) {
     `  4. read-only: ${ARTIFACT_MODE_META["read-only"].summary}`,
     `  5. block: ${ARTIFACT_MODE_META.block.summary}`,
     `  6. off: ${ARTIFACT_MODE_META.off.summary}`,
-    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | read-only | block | off | mode <mode> | status | setup | ensure | restart | json | trust-ca | --help]",
+    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | read-only | block | off | mode <mode> | status | setup | models | ensure | restart | json | trust-ca | --help]",
   ].join("\n");
 }
 
@@ -4393,6 +5555,7 @@ function formatHelp() {
     "  personal-pin restart [--json]    Gracefully restart the verified local proxy daemon",
     "  personal-pin status [--json]     Show daemon status, counters, credentials, and CA trust state",
     "  personal-pin json                Ensure daemon is running and print health JSON",
+    "  personal-pin models [options]    List custom endpoint models or sync/clear Claude /model picker options",
     "  personal-pin trust-ca [--json]   Ensure local CA exists and show Node/OS trust setup instructions",
     "  personal-pin serve               Run the proxy daemon in the foreground",
     "  personal-pin help | --help       Show this help message",
@@ -4412,15 +5575,35 @@ function formatHelp() {
     "  --pin-rc <0|1>                  Pin Remote Control (/rc) control-plane routes (default: 1)",
     "  --upstream-direct <0|1>         Send pinned RC/artifacts directly without upstream proxy (default: 1)",
     "  --upstream-proxy-port <0..65535> Optional local upstream HTTP CONNECT proxy port (default: 0, disabled)",
-    "  --json                          Output JSON for ensure/restart/status/trust-ca/setup",
+    "  --inference-url <url>           Optional custom Anthropic-compatible inference base URL (default: '')",
+    "  --inference-model <spec>        Optional model override or tier map (opus=...,sonnet=...,haiku=...,default=...)",
+    "  --inference-auth-header <hdr>   Auth header for custom inference: x-api-key (default) or bearer",
+    "  --inference-api-key-env <name>  Env var name holding custom inference API key (default: PERSONAL_PIN_INFERENCE_API_KEY)",
+    "  --inference-api-key-file <path> Optional 0600 file containing custom inference API key",
+    "  --sync                          Sync discovered/specified custom models into Claude settings.json (models)",
+    "  --clear                         Remove personal-pin custom model rows from Claude settings.json (models)",
+    "  --replace                       Set modelPicker.replaceBuiltInOptions=true when syncing (models --sync)",
+    "  --models <csv>                  Comma-separated model IDs instead of fetching /v1/models (models --sync)",
+    "  --behaves-as <model>            Built-in capability baseline for synced models (default: claude-sonnet-4-6)",
+    "  --filter <substr>               Filter discovered models by substring (models)",
+    "  --limit <1..100>                Maximum models to list or sync (default: 25, max: 100)",
+    "  --settings <path>               Target Claude settings.json path (default: ~/.claude/settings.json)",
+    "  --json                          Output JSON for ensure/restart/status/models/trust-ca/setup",
     "",
     "Environment variables:",
-    "  PERSONAL_PIN_STATE_DIR           Override state directory (default: $XDG_STATE_HOME/personal-pin or ~/.local/state/personal-pin)",
-    "  PERSONAL_PIN_ACCOUNTS_DIR        Override multi-account credentials directory (fallback: CLAUDE_ACCOUNTS_DIR, ~/.claude/accounts)",
-    "  PERSONAL_PIN_UPSTREAM_PROXY_PORT Optional upstream HTTP CONNECT proxy port (fallback: UPSTREAM_PROXY_PORT; default: 0)",
-    "  PERSONAL_PIN_UPSTREAM_CA_CERT    Optional custom CA certificate path",
-    "  PERSONAL_PIN_UPSTREAM_CA_KEY     Optional custom CA private key path",
-    "  NODE_EXTRA_CA_CERTS             Set to the CA certificate path so Node.js/Claude Code trusts the standalone proxy CA",
+    "  PERSONAL_PIN_STATE_DIR                Override state directory (default: $XDG_STATE_HOME/personal-pin or ~/.local/state/personal-pin)",
+    "  PERSONAL_PIN_ACCOUNTS_DIR             Override multi-account credentials directory (fallback: CLAUDE_ACCOUNTS_DIR, ~/.claude/accounts)",
+    "  PERSONAL_PIN_UPSTREAM_PROXY_PORT      Optional upstream HTTP CONNECT proxy port (fallback: UPSTREAM_PROXY_PORT; default: 0)",
+    "  PERSONAL_PIN_INFERENCE_URL            Optional custom Anthropic-compatible inference base URL",
+    "  PERSONAL_PIN_INFERENCE_MODEL          Optional custom inference model override or tier mapping",
+    "  PERSONAL_PIN_INFERENCE_AUTH_HEADER    Custom inference auth header: x-api-key or bearer",
+    "  PERSONAL_PIN_INFERENCE_API_KEY_ENV    Env var name holding custom inference API key (default: PERSONAL_PIN_INFERENCE_API_KEY)",
+    "  PERSONAL_PIN_INFERENCE_API_KEY_FILE   Optional 0600 file path holding custom inference API key",
+    "  PERSONAL_PIN_INFERENCE_API_KEY        Default env var holding custom inference API key (never persisted)",
+    "  PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE  Set to 1 to allow RFC1918/ULA HTTPS custom inference endpoints",
+    "  PERSONAL_PIN_UPSTREAM_CA_CERT         Optional custom CA certificate path",
+    "  PERSONAL_PIN_UPSTREAM_CA_KEY          Optional custom CA private key path",
+    "  NODE_EXTRA_CA_CERTS                   Set to the CA certificate path so Node.js/Claude Code trusts the standalone proxy CA",
   ].join("\n");
 }
 
@@ -5302,6 +6485,442 @@ export async function runSetup(cfg = {}, deps = {}) {
   return emitFailure(baseResult({ ok: false, action: "error", error: `Unknown setup mode: ${targetMode}` }));
 }
 
+const MAX_MODELS_RESP_BYTES = 4 * 1024 * 1024;
+const PERSONAL_PIN_MODEL_MARKER = "[personal-pin]";
+
+/** Parse an Anthropic/OpenAI-compatible /v1/models JSON payload into normalized model items. */
+export function parseModelsListResponse(payload) {
+  const rawList = Array.isArray(payload?.data)
+    ? payload.data
+    : Array.isArray(payload?.models)
+      ? payload.models
+      : null;
+  if (!rawList) {
+    throw new Error("Unexpected /v1/models response shape: expected a 'data' or 'models' array.");
+  }
+  const seen = new Set();
+  const out = [];
+  for (const item of rawList) {
+    let id = "";
+    let label = "";
+    let description = "";
+    if (typeof item === "string") {
+      id = sanitizeText(item, 200);
+      label = id;
+    } else if (item && typeof item === "object" && !Array.isArray(item)) {
+      const rawId = item.id ?? item.model ?? item.name;
+      if (typeof rawId === "string") {
+        id = sanitizeText(rawId, 200);
+      }
+      const rawLabel = item.display_name ?? item.label ?? item.name ?? id;
+      label = typeof rawLabel === "string" && rawLabel.trim() ? sanitizeText(rawLabel, 200) : id;
+      if (typeof item.description === "string") {
+        description = sanitizeText(item.description, 300);
+      }
+    }
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label, description });
+  }
+  return out;
+}
+
+/** Extract unique non-empty model IDs from an inferenceModel string or tier mapping. */
+export function extractFallbackModelsFromSpec(spec) {
+  if (typeof spec !== "string") return [];
+  const trimmed = spec.trim();
+  if (!trimmed) return [];
+  resolveInferenceModel("claude-sonnet-4-5", trimmed);
+  if (!trimmed.includes("=")) {
+    return [{ id: sanitizeText(trimmed, 200), label: sanitizeText(trimmed, 200), description: "" }];
+  }
+  const seen = new Set();
+  const out = [];
+  for (const part of trimmed.split(",")) {
+    const seg = part.trim();
+    const eqIdx = seg.indexOf("=");
+    if (eqIdx <= 0) continue;
+    const id = sanitizeText(seg.slice(eqIdx + 1).trim(), 200);
+    if (!id || seen.has(id)) continue;
+    seen.add(id);
+    out.push({ id, label: id, description: "" });
+  }
+  return out;
+}
+
+/** Fetch GET <inferenceUrl>/v1/models directly with strict SSRF validation and zero OAuth headers. */
+export async function fetchCustomModels(cfg, deps = {}) {
+  const env = deps.env || process.env;
+  const allowPrivate = Boolean(
+    cfg?.allowPrivateInference || env.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+  );
+  const endpoint = parseInferenceEndpoint(cfg?.inferenceUrl || "", {
+    proxyPort: cfg?.port,
+    allowPrivate,
+  });
+  if (!endpoint) {
+    throw new Error("No custom inference URL configured. Pass --inference-url <url> or configure inferenceUrl first.");
+  }
+
+  const keyInfo = loadInferenceApiKey(cfg, env);
+  if (keyInfo.source === "error") {
+    throw new Error(keyInfo.error || "Failed to load custom inference API key.");
+  }
+  if (!keyInfo.key && !endpoint.isLoopback) {
+    const envLabel = cfg?.inferenceApiKeyEnv || DEFAULT_INFERENCE_API_KEY_ENV;
+    throw new Error(
+      `Custom inference API key is required for ${endpoint.host} (set ${envLabel} or --inference-api-key-file).`,
+    );
+  }
+
+  const targetPath = joinInferenceTargetPath(endpoint.pathname, "/v1/models");
+  const authHeader = normalizeInferenceAuthHeader(cfg?.inferenceAuthHeader);
+  const reqHeaders = {
+    host: endpoint.host,
+    accept: "application/json",
+    connection: "close",
+  };
+  if (keyInfo.key) {
+    if (authHeader === "bearer") {
+      reqHeaders.authorization = `Bearer ${keyInfo.key}`;
+    } else {
+      reqHeaders["x-api-key"] = keyInfo.key;
+    }
+  }
+
+  const caList = [...tls.rootCertificates];
+  if (deps.upstreamCaCert) caList.push(deps.upstreamCaCert);
+  const dnsLookupFn = typeof deps.dnsLookupFn === "function" ? deps.dnsLookupFn : dnsLookup;
+  const socket = await connectCustomInferenceSocket(endpoint, {
+    allowPrivate,
+    caList,
+    dnsLookupFn,
+    upstreamHostMap: deps.upstreamHostMap || null,
+  });
+
+  const transport = endpoint.protocol === "https:" ? https : http;
+  return new Promise((resolveFetch, rejectFetch) => {
+    let settled = false;
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      if (!socket.destroyed) socket.destroy();
+      rejectFetch(err);
+    };
+    const finishOk = (val) => {
+      if (settled) return;
+      settled = true;
+      resolveFetch(val);
+    };
+
+    const req = transport.request(
+      {
+        hostname: endpoint.hostname,
+        port: endpoint.port,
+        path: targetPath,
+        method: "GET",
+        headers: reqHeaders,
+        createConnection: () => socket,
+        agent: false,
+        noDelay: true,
+        timeout: CONNECT_TIMEOUT_MS,
+      },
+      (res) => {
+        const statusCode = res.statusCode || 502;
+        readUpstreamBody(res, MAX_MODELS_RESP_BYTES).then(
+          (buf) => {
+            if (!socket.destroyed) socket.destroy();
+            if (statusCode === 404 || statusCode === 405 || statusCode === 501) {
+              finishOk({ endpoint, statusCode, unsupported: true, models: [] });
+              return;
+            }
+            if (statusCode < 200 || statusCode >= 300) {
+              const snippet = sanitizeText(buf.toString("utf8"), 200);
+              finishErr(new Error(`Custom /v1/models request failed (HTTP ${statusCode}): ${snippet || "upstream_error"}`));
+              return;
+            }
+            let parsed;
+            try {
+              parsed = JSON.parse(buf.toString("utf8"));
+            } catch {
+              finishErr(new Error("Custom /v1/models returned invalid JSON."));
+              return;
+            }
+            try {
+              const models = parseModelsListResponse(parsed);
+              finishOk({ endpoint, statusCode, unsupported: false, models });
+            } catch (parseErr) {
+              finishErr(parseErr);
+            }
+          },
+          finishErr,
+        );
+      },
+    );
+    req.on("timeout", () => {
+      req.destroy(new Error("Custom /v1/models request timed out."));
+    });
+    req.on("error", finishErr);
+    req.end();
+  });
+}
+
+function isPersonalPinModelOption(entry) {
+  return Boolean(
+    entry &&
+      typeof entry === "object" &&
+      typeof entry.description === "string" &&
+      entry.description.includes(PERSONAL_PIN_MODEL_MARKER),
+  );
+}
+
+function readAndValidateSettingsObject(settingsPath) {
+  assertNotSymlink(dirname(settingsPath), "settings directory");
+  assertNotSymlink(settingsPath, "settings file");
+  if (!existsSync(settingsPath)) {
+    return { exists: false, raw: "", obj: {} };
+  }
+  const st = lstatSync(settingsPath);
+  if (st.isSymbolicLink() || !st.isFile()) {
+    throw new Error(`Settings path must be a regular file: ${sanitizeText(settingsPath, 160)}`);
+  }
+  const raw = readFileSync(settingsPath, "utf8");
+  let parsed;
+  try {
+    parsed = JSON.parse(raw || "{}");
+  } catch (err) {
+    throw new Error(`Invalid JSON in settings file (${sanitizeText(settingsPath, 160)}): ${err?.message || err}`);
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Settings file must contain a JSON object (${sanitizeText(settingsPath, 160)}).`);
+  }
+  return { exists: true, raw, obj: parsed };
+}
+
+function createSettingsBackup0600(settingsPath, rawContent) {
+  const stamp = new Date().toISOString().replace(/[:.]/g, "-");
+  let backupPath = `${settingsPath}.bak-${stamp}`;
+  if (existsSync(backupPath)) {
+    backupPath = `${backupPath}-${process.pid}-${randomBytes(3).toString("hex")}`;
+  }
+  writeFileAtomic(backupPath, rawContent, 0o600);
+  return backupPath;
+}
+
+/** Merge [personal-pin]-marked custom model entries into Claude settings.json with a 0600 backup. */
+export function syncModelsToSettings({
+  settingsPath,
+  models,
+  host = "custom",
+  behavesAs = "claude-sonnet-4-6",
+  replace = false,
+}) {
+  const state = readAndValidateSettingsObject(settingsPath);
+  const backupPath = state.exists ? createSettingsBackup0600(settingsPath, state.raw) : null;
+
+  const existingPicker =
+    state.obj.modelPicker && typeof state.obj.modelPicker === "object" && !Array.isArray(state.obj.modelPicker)
+      ? state.obj.modelPicker
+      : {};
+  const existingOptions = Array.isArray(existingPicker.options) ? existingPicker.options : [];
+  const preservedOptions = existingOptions.filter((opt) => !isPersonalPinModelOption(opt));
+  const preservedModelIds = new Set(
+    preservedOptions
+      .map((opt) => (opt && typeof opt === "object" && typeof opt.model === "string" ? opt.model : ""))
+      .filter(Boolean),
+  );
+
+  const safeHost = sanitizeText(host || "custom", 120) || "custom";
+  const generatedOptions = [];
+  for (const m of models) {
+    const id = sanitizeText(m?.id || "", 200);
+    if (!id || preservedModelIds.has(id)) continue;
+    preservedModelIds.add(id);
+    const label = sanitizeText(m?.label || id, 200) || id;
+    generatedOptions.push({
+      model: id,
+      label,
+      description: `Custom via ${safeHost} ${PERSONAL_PIN_MODEL_MARKER}`,
+      behavesAs,
+    });
+  }
+
+  const nextReplaceBuiltIn = replace
+    ? true
+    : typeof existingPicker.replaceBuiltInOptions === "boolean"
+      ? existingPicker.replaceBuiltInOptions
+      : false;
+
+  const nextSettings = {
+    ...state.obj,
+    modelPicker: {
+      ...existingPicker,
+      replaceBuiltInOptions: nextReplaceBuiltIn,
+      options: [...preservedOptions, ...generatedOptions],
+    },
+  };
+  writeFileAtomic(settingsPath, JSON.stringify(nextSettings, null, 2) + "\n", 0o600);
+  return {
+    ok: true,
+    action: "sync",
+    settingsPath,
+    backupPath,
+    syncedCount: generatedOptions.length,
+    preservedCount: preservedOptions.length,
+    replaceBuiltInOptions: nextReplaceBuiltIn,
+    models: generatedOptions,
+  };
+}
+
+/** Remove [personal-pin]-marked custom model entries from Claude settings.json with a 0600 backup. */
+export function clearModelsFromSettings({ settingsPath }) {
+  const state = readAndValidateSettingsObject(settingsPath);
+  if (!state.exists) {
+    return { ok: true, action: "clear", settingsPath, backupPath: null, clearedCount: 0, remainingCount: 0 };
+  }
+  const backupPath = createSettingsBackup0600(settingsPath, state.raw);
+  const existingPicker =
+    state.obj.modelPicker && typeof state.obj.modelPicker === "object" && !Array.isArray(state.obj.modelPicker)
+      ? state.obj.modelPicker
+      : null;
+  const existingOptions = Array.isArray(existingPicker?.options) ? existingPicker.options : [];
+  const remainingOptions = existingOptions.filter((opt) => !isPersonalPinModelOption(opt));
+  const clearedCount = existingOptions.length - remainingOptions.length;
+
+  const nextSettings = { ...state.obj };
+  if (existingPicker) {
+    if (remainingOptions.length === 0) {
+      delete nextSettings.modelPicker;
+    } else {
+      nextSettings.modelPicker = {
+        ...existingPicker,
+        options: remainingOptions,
+      };
+    }
+  }
+  writeFileAtomic(settingsPath, JSON.stringify(nextSettings, null, 2) + "\n", 0o600);
+  return {
+    ok: true,
+    action: "clear",
+    settingsPath,
+    backupPath,
+    clearedCount,
+    remainingCount: remainingOptions.length,
+  };
+}
+
+/** Execute `personal-pin models` (list, --sync, or --clear) with config.json merging. */
+export async function runModelsCommand(cfg, deps = {}) {
+  const env = deps.env || process.env;
+  const configFile = deps.configFile !== undefined ? deps.configFile : CONFIG_FILE;
+  const writeOut = deps.writeOut || ((s) => process.stdout.write(s));
+  const effectiveCfg = mergeSavedConfig(cfg, configFile);
+  const homeDir = typeof env.HOME === "string" && env.HOME.trim() ? env.HOME.trim() : HOME;
+  const settingsPath = effectiveCfg.modelsSettingsPath
+    ? expandHomePath(effectiveCfg.modelsSettingsPath, env)
+    : join(homeDir, ".claude", "settings.json");
+
+  if (effectiveCfg.modelsClear) {
+    const res = clearModelsFromSettings({ settingsPath });
+    if (effectiveCfg.json) {
+      writeOut(`${JSON.stringify(res, null, 2)}\n`);
+    } else {
+      writeOut(
+        `[personal-pin] Cleared ${res.clearedCount} custom model option(s) from ${res.settingsPath}${res.backupPath ? ` (backup: ${res.backupPath})` : ""}.\n`,
+      );
+    }
+    return res;
+  }
+
+  let models = [];
+  let source = "remote";
+  let hostLabel = "custom";
+
+  const allowPrivate = Boolean(
+    effectiveCfg.allowPrivateInference || env.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+  );
+  const endpoint = parseInferenceEndpoint(effectiveCfg.inferenceUrl || "", {
+    proxyPort: effectiveCfg.port,
+    allowPrivate,
+  });
+  if (endpoint) {
+    hostLabel = endpoint.host;
+  }
+
+  if (effectiveCfg.modelsList) {
+    source = "explicit";
+    const seen = new Set();
+    for (const part of effectiveCfg.modelsList.split(",")) {
+      const id = sanitizeText(part.trim(), 200);
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      models.push({ id, label: id, description: "" });
+    }
+  } else {
+    const fetched = await fetchCustomModels(effectiveCfg, deps);
+    if (fetched.unsupported) {
+      const fallback = extractFallbackModelsFromSpec(effectiveCfg.inferenceModel || "");
+      if (fallback.length === 0) {
+        throw new Error(
+          `Custom endpoint ${endpoint.host} returned HTTP ${fetched.statusCode} for /v1/models and no inferenceModel is configured. Pass --models <csv> or configure --inference-model.`,
+        );
+      }
+      source = "inferenceModel_fallback";
+      models = fallback;
+    } else {
+      models = fetched.models;
+    }
+  }
+
+  const filterStr = String(effectiveCfg.modelsFilter || "").trim().toLowerCase();
+  if (filterStr) {
+    models = models.filter(
+      (m) => m.id.toLowerCase().includes(filterStr) || m.label.toLowerCase().includes(filterStr),
+    );
+  }
+  const limit = Math.min(100, Math.max(1, Number(effectiveCfg.modelsLimit) || 25));
+  models = models.slice(0, limit);
+
+  if (effectiveCfg.modelsSync) {
+    if (models.length === 0) {
+      throw new Error("No custom models matched to sync into settings.json.");
+    }
+    const syncRes = syncModelsToSettings({
+      settingsPath,
+      models,
+      host: hostLabel,
+      behavesAs: effectiveCfg.modelsBehavesAs || "claude-sonnet-4-6",
+      replace: Boolean(effectiveCfg.modelsReplace),
+    });
+    const outPayload = { ...syncRes, source, host: hostLabel };
+    if (effectiveCfg.json) {
+      writeOut(`${JSON.stringify(outPayload, null, 2)}\n`);
+    } else {
+      writeOut(
+        `[personal-pin] Synced ${syncRes.syncedCount} custom model(s) into ${syncRes.settingsPath} (preserved=${syncRes.preservedCount}, replaceBuiltInOptions=${syncRes.replaceBuiltInOptions}${syncRes.backupPath ? `, backup=${syncRes.backupPath}` : ""}).\n`,
+      );
+    }
+    return outPayload;
+  }
+
+  const listPayload = { ok: true, action: "list", host: hostLabel, source, count: models.length, models };
+  if (effectiveCfg.json) {
+    writeOut(`${JSON.stringify(listPayload, null, 2)}\n`);
+  } else {
+    if (models.length === 0) {
+      writeOut(`[personal-pin] No models returned by ${hostLabel}.\n`);
+    } else {
+      const lines = [`[personal-pin] Models from ${hostLabel} (${models.length}, source=${source}):`];
+      for (const m of models) {
+        const labelSuffix = m.label && m.label !== m.id ? ` (${m.label})` : "";
+        lines.push(`  - ${m.id}${labelSuffix}`);
+      }
+      writeOut(`${lines.join("\n")}\n`);
+    }
+  }
+  return listPayload;
+}
+
 async function applyModeChoice(mode, cfg, configFile = CONFIG_FILE, tokenFile = TOKEN_FILE) {
   const effectiveCfg = mergeSavedConfig(cfg, configFile);
   const nextCfg = {
@@ -5594,6 +7213,13 @@ if (isMainEntry()) {
           `${formatTrustCaOutput(ca, { caTrusted, caTrustedInEnv, caTrustedInOs })}\n`,
         );
       }
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "models") {
+    try {
+      await runModelsCommand(cfg);
     } catch (err) {
       process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
       process.exit(1);

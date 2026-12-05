@@ -73,6 +73,40 @@
       "title": "Pin Remote Control (/rc)",
       "description": "Route /v1/environments/bridge, /v1/sessions, and /v2/session_ingress to the pinned account.",
       "default": true
+    },
+    "inferenceUrl": {
+      "type": "string",
+      "title": "Custom Inference Endpoint URL",
+      "description": "Optional opt-in Anthropic-compatible inference base URL (for example https://api.kimi.com/coding or http://127.0.0.1:4000). Leave empty to keep standard Anthropic inference. Never include username or password in the URL.",
+      "default": ""
+    },
+    "inferenceModel": {
+      "type": "string",
+      "title": "Custom Inference Model Override",
+      "description": "Optional model override when custom inference is enabled: a single model name (for example kimi-for-coding) or a comma-separated tier mapping (opus=...,sonnet=...,haiku=...,default=...).",
+      "default": ""
+    },
+    "inferenceAuthHeader": {
+      "type": "string",
+      "title": "Custom Inference Auth Header",
+      "description": "Authentication header sent to the custom inference endpoint (x-api-key or bearer).",
+      "default": "x-api-key",
+      "options": [
+        "x-api-key",
+        "bearer"
+      ]
+    },
+    "inferenceApiKeyEnv": {
+      "type": "string",
+      "title": "Custom Inference API Key Env Var",
+      "description": "Environment variable name holding the custom inference API key (never put the raw API key secret in settings.json).",
+      "default": "PERSONAL_PIN_INFERENCE_API_KEY"
+    },
+    "inferenceApiKeyFile": {
+      "type": "string",
+      "title": "Custom Inference API Key File",
+      "description": "Optional path to a 0600 file containing the custom inference API key (never put raw secrets in settings.json).",
+      "default": ""
     }
   }
 }

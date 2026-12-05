@@ -25,9 +25,11 @@ import { fileURLToPath } from "node:url";
 import {
   appendLog,
   ARTIFACT_MODES,
+  buildCustomInferenceHeaders,
   canonicalizeRequestPath,
   classifyRoute,
   claudeJsonPathForAccount,
+  clearModelsFromSettings,
   createAuthStore,
   createPinServer,
   credsPathForAccount,
@@ -35,6 +37,8 @@ import {
   ensureLeafCertForHost,
   ensureLocalCa,
   ensureRunning,
+  extractFallbackModelsFromSpec,
+  fetchCustomModels,
   formatSetupPrintOutput,
   formatStatus,
   isAllowedInReadOnlyArtifactRpcBody,
@@ -46,25 +50,33 @@ import {
   isJwtBearer,
   isRcWorkerPath,
   isReadOnlyArtifactRpcBody,
+  joinInferenceTargetPath,
+  loadInferenceApiKey,
   loadPersistedConfig,
   mergeCallerCaTrust,
   normalizeArtifactMode,
   parseArgs,
   parseHostPort,
+  parseInferenceEndpoint,
+  parseModelsListResponse,
   postConfigUpdate,
   probeDaemonHealth,
   resolveEffectiveArtifactMode,
+  resolveInferenceModel,
   resolveSetupCliCommand,
   resolveShellRcPath,
   resolveStateDir,
   rewritePinnedHeaders,
+  runModelsCommand,
   runSetup,
   sanitizeText,
   savePersistedConfig,
   shellQuote,
+  stripOauthBetaHeader,
+  syncModelsToSettings,
   updateShellRcFile,
 } from "../bin/pin-daemon.mjs";
-import { register as registerPluginHooks } from "../hooks/register.ts";
+import { formatStatusBadge, parsePluginConfig, register as registerPluginHooks } from "../hooks/register.ts";
 
 function runOpenssl(args) {
   const res = spawnSync("openssl", args, { encoding: "utf8" });
@@ -4985,4 +4997,1244 @@ test("hooks/register.ts supports read-only and block aliases, preserves them whe
   assert.match(helpOut.text, /read-only \| block/);
   const invalidModeOut = await hLive.handlers.get("command.run")(hLive.$, { args: "mode bogus" });
   assert.match(invalidModeOut.text, /read-only, block, off/);
+});
+
+test("custom inference helpers: parseInferenceEndpoint, joinInferenceTargetPath, resolveInferenceModel, stripOauthBetaHeader, loadInferenceApiKey", (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-infer-unit-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. parseInferenceEndpoint
+  assert.equal(parseInferenceEndpoint(""), null);
+  assert.equal(parseInferenceEndpoint("   "), null);
+  assert.equal(parseInferenceEndpoint(null), null);
+  assert.equal(parseInferenceEndpoint(undefined), null);
+
+  for (const badUrl of [
+    "https://user:pass@api.kimi.com/coding",
+    "https://user@api.kimi.com/coding",
+    "https://@api.kimi.com/coding",
+    "ftp://api.kimi.com/coding",
+    "http://api.kimi.com/coding",
+    "http://10.0.0.5:4000/v1",
+    "https://169.254.169.254/latest",
+    "https://[fe80::1]/v1",
+    "https://[::ffff:169.254.169.254]/v1",
+    "https://0.0.0.0/v1",
+    "http://0.0.0.0:4000",
+    "https://[::]/v1",
+    "https://224.0.0.1/v1",
+    "https://[ff02::1]/v1",
+    "https://api.kimi.com/coding?foo=1",
+    "https://api.kimi.com/coding#frag",
+    "http://127.0.0.1:43118",
+    "http://localhost:43118/v1",
+    "http://[::1]:43118/v1",
+    "https://127.0.0.1:43118",
+  ]) {
+    assert.throws(
+      () => parseInferenceEndpoint(badUrl, { proxyPort: 43118, allowPrivate: true }),
+      `Expected rejection for ${badUrl}`,
+    );
+  }
+
+  for (const privUrl of [
+    "https://10.0.0.5:8443/v1",
+    "https://172.16.1.10/v1",
+    "https://192.168.1.20/v1",
+    "https://[fd00::1]:8443/v1",
+    "https://llm.local/v1",
+    "https://llm.internal/v1",
+  ]) {
+    assert.throws(() => parseInferenceEndpoint(privUrl, { proxyPort: 43118, allowPrivate: false }));
+    const allowedPriv = parseInferenceEndpoint(privUrl, { proxyPort: 43118, allowPrivate: true });
+    assert.ok(allowedPriv);
+    assert.equal(allowedPriv.isLoopback, false);
+  }
+
+  // Non-loopback http: stays rejected even when allowPrivate=true
+  assert.throws(() => parseInferenceEndpoint("http://192.168.1.20:4000", { proxyPort: 43118, allowPrivate: true }));
+
+  const ext = parseInferenceEndpoint("https://api.kimi.com/coding", { proxyPort: 43118, allowPrivate: false });
+  assert.deepEqual(ext, {
+    origin: "https://api.kimi.com",
+    host: "api.kimi.com",
+    port: 443,
+    pathname: "/coding",
+    protocol: "https:",
+    isLoopback: false,
+    hostname: "api.kimi.com",
+  });
+
+  const lbHttp = parseInferenceEndpoint("http://[::1]:4000/v1", { proxyPort: 43118 });
+  assert.deepEqual(lbHttp, {
+    origin: "http://[::1]:4000",
+    host: "[::1]:4000",
+    port: 4000,
+    pathname: "/v1",
+    protocol: "http:",
+    isLoopback: true,
+    hostname: "::1",
+  });
+
+  const lbHttps = parseInferenceEndpoint("https://localhost:8443", { proxyPort: 43118 });
+  assert.equal(lbHttps.isLoopback, true);
+  assert.equal(lbHttps.port, 8443);
+
+  // 2. joinInferenceTargetPath
+  assert.equal(joinInferenceTargetPath("/", "/v1/messages"), "/v1/messages");
+  assert.equal(joinInferenceTargetPath("/coding", "/v1/messages"), "/coding/v1/messages");
+  assert.equal(joinInferenceTargetPath("/coding/", "/v1/messages?beta=true"), "/coding/v1/messages?beta=true");
+  assert.equal(joinInferenceTargetPath("/v1", "/v1/messages"), "/v1/messages");
+  assert.equal(joinInferenceTargetPath("/v1/", "/v1/messages/count_tokens?x=1"), "/v1/messages/count_tokens?x=1");
+  assert.equal(joinInferenceTargetPath("/api/v1", "/v1/messages"), "/api/v1/messages");
+  assert.equal(joinInferenceTargetPath("/api/v1", "/v1"), "/api/v1");
+  assert.equal(joinInferenceTargetPath("/v10", "/v1/messages"), "/v10/v1/messages");
+
+  // 3. resolveInferenceModel (including custom-ID passthrough)
+  assert.equal(resolveInferenceModel("claude-sonnet-4-6", ""), "claude-sonnet-4-6");
+  assert.equal(resolveInferenceModel("claude-sonnet-4-6", "  kimi-for-coding  "), "kimi-for-coding");
+  assert.equal(resolveInferenceModel("opus[1m]", "kimi-for-coding"), "kimi-for-coding");
+  assert.equal(resolveInferenceModel("haiku", "kimi-for-coding"), "kimi-for-coding");
+  assert.equal(resolveInferenceModel("kimi-k2-thinking", "kimi-for-coding"), "kimi-k2-thinking");
+
+  const tierSpec = "opus=kimi-k2-thinking,sonnet=kimi-for-coding,haiku=kimi-fast,default=kimi-default";
+  assert.equal(resolveInferenceModel("claude-OPUS-4-6", tierSpec), "kimi-k2-thinking");
+  assert.equal(resolveInferenceModel("claude-sonnet-4-6", tierSpec), "kimi-for-coding");
+  assert.equal(resolveInferenceModel("claude-haiku-4-5-20251001", tierSpec), "kimi-fast");
+  assert.equal(resolveInferenceModel("fable", tierSpec), "kimi-default");
+  // Non-Claude /model IDs are preserved untouched even when tierSpec is configured
+  for (const customId of ["kimi-k2-thinking", "glm-4.7", "deepseek-reasoner", "openai/gpt-5"]) {
+    assert.equal(resolveInferenceModel(customId, tierSpec), customId);
+  }
+  assert.equal(resolveInferenceModel("claude-haiku-4-5", "opus=kimi-k2"), "claude-haiku-4-5");
+  assert.throws(() => resolveInferenceModel("claude-sonnet-4-6", "bogus=kimi"));
+  assert.throws(() => resolveInferenceModel("claude-sonnet-4-6", "opus="));
+
+  // 4. stripOauthBetaHeader
+  assert.equal(stripOauthBetaHeader(undefined), null);
+  assert.equal(stripOauthBetaHeader("oauth-2025-04-20"), null);
+  assert.equal(stripOauthBetaHeader("OAUTH-2025-04-20, oauth-extra"), null);
+  assert.equal(
+    stripOauthBetaHeader("oauth-2025-04-20, claude-code-20250219, interleaved-thinking-2025-05-14"),
+    "claude-code-20250219,interleaved-thinking-2025-05-14",
+  );
+  assert.equal(
+    stripOauthBetaHeader(["oauth-2025-04-20", "prompt-caching-2024-07-31"]),
+    "prompt-caching-2024-07-31",
+  );
+
+  // 5. loadInferenceApiKey
+  const keyVal = ["sk", "unit", "custom", "999"].join("-");
+  const envVal = ["sk", "env", "custom", "888"].join("-");
+  const keyFile = join(tmpDir, "infer.key");
+  writeFileSync(keyFile, `  ${keyVal}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+  assert.deepEqual(
+    loadInferenceApiKey(
+      { inferenceApiKeyFile: keyFile, inferenceApiKeyEnv: "MY_CUSTOM_KEY" },
+      { MY_CUSTOM_KEY: envVal },
+    ),
+    { key: keyVal, source: "file" },
+  );
+
+  // Loose 0644 permissions rejected cleanly
+  chmodSync(keyFile, 0o644);
+  const looseRes = loadInferenceApiKey(
+    { inferenceApiKeyFile: keyFile, inferenceApiKeyEnv: "MY_CUSTOM_KEY" },
+    { MY_CUSTOM_KEY: envVal },
+  );
+  assert.equal(looseRes.source, "error");
+  assert.equal(looseRes.key, "");
+  assert.match(looseRes.error, /0600/);
+
+  // Symlink rejected cleanly
+  const symKey = join(tmpDir, "infer-link.key");
+  symlinkSync(keyFile, symKey);
+  const symRes = loadInferenceApiKey({ inferenceApiKeyFile: symKey }, {});
+  assert.equal(symRes.source, "error");
+  assert.match(symRes.error, /symlink/i);
+
+  // Directory & empty file rejected cleanly
+  const dirKey = join(tmpDir, "dir-key");
+  mkdirSync(dirKey, { mode: 0o700 });
+  assert.equal(loadInferenceApiKey({ inferenceApiKeyFile: dirKey }, {}).source, "error");
+  const emptyKey = join(tmpDir, "empty.key");
+  writeFileSync(emptyKey, "   \n", { mode: 0o600 });
+  assert.equal(loadInferenceApiKey({ inferenceApiKeyFile: emptyKey }, {}).source, "error");
+
+  // Env fallback
+  assert.deepEqual(
+    loadInferenceApiKey({ inferenceApiKeyFile: "", inferenceApiKeyEnv: "" }, { PERSONAL_PIN_INFERENCE_API_KEY: ` ${envVal} ` }),
+    { key: envVal, source: "env" },
+  );
+  assert.deepEqual(loadInferenceApiKey({ inferenceApiKeyFile: "", inferenceApiKeyEnv: "CUSTOM_KEY_ENV" }, {}), {
+    key: "",
+    source: "none",
+  });
+  // 6. buildCustomInferenceHeaders
+  const customTokHdr = ["sk", "hdr", "test", "555"].join("-");
+  const builtHdrs = buildCustomInferenceHeaders(
+    {
+      Authorization: "Bearer old-oauth",
+      "X-Api-Key": "old-key",
+      "X-Organization-Uuid": "org-1",
+      "X-Trusted-Device-Token": "dev-1",
+      "X-Anthropic-Billing-Header": "bill-1",
+      Cookie: "a=b",
+      Connection: "keep-alive, x-custom-hop",
+      "x-custom-hop": "drop-me",
+      "Anthropic-Beta": "oauth-2025-04-20, claude-code-20250219",
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+    },
+    {
+      endpoint: { host: "api.kimi.com" },
+      key: customTokHdr,
+      authHeader: "bearer",
+      contentLength: 42,
+    },
+  );
+  assert.equal(builtHdrs.host, "api.kimi.com");
+  assert.equal(builtHdrs.authorization, `Bearer ${customTokHdr}`);
+  assert.equal(builtHdrs["x-api-key"], undefined);
+  assert.equal(builtHdrs["x-organization-uuid"], undefined);
+  assert.equal(builtHdrs["x-trusted-device-token"], undefined);
+  assert.equal(builtHdrs["x-anthropic-billing-header"], undefined);
+  assert.equal(builtHdrs.cookie, undefined);
+  assert.equal(builtHdrs["x-custom-hop"], undefined);
+  assert.equal(builtHdrs["anthropic-beta"], "claude-code-20250219");
+  assert.equal(builtHdrs["content-length"], "42");
+  assert.equal(builtHdrs["transfer-encoding"], undefined);
+});
+
+test("parseArgs, config.json persistence, ensureRunning restart on inference changes, formatStatus, and --help", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-infer-cfg-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const defaults = parseArgs(["node", "pin-daemon.mjs", "status"], {});
+  assert.equal(defaults.inferenceUrl, "");
+  assert.equal(defaults.inferenceModel, "");
+  assert.equal(defaults.inferenceAuthHeader, "x-api-key");
+  assert.equal(defaults.inferenceApiKeyEnv, "PERSONAL_PIN_INFERENCE_API_KEY");
+  assert.equal(defaults.inferenceApiKeyFile, "");
+
+  const parsedFlags = parseArgs(
+    [
+      "node",
+      "pin-daemon.mjs",
+      "ensure",
+      "--inference-url",
+      "https://api.kimi.com/coding",
+      "--inference-model",
+      "opus=kimi-k2-thinking,default=kimi-for-coding",
+      "--inference-auth-header",
+      "BEARER",
+      "--inference-api-key-env",
+      "KIMI_API_KEY",
+      "--inference-api-key-file",
+      "/tmp/kimi.key",
+    ],
+    {},
+  );
+  assert.equal(parsedFlags.inferenceUrl, "https://api.kimi.com/coding");
+  assert.equal(parsedFlags.inferenceModel, "opus=kimi-k2-thinking,default=kimi-for-coding");
+  assert.equal(parsedFlags.inferenceAuthHeader, "bearer");
+  assert.equal(parsedFlags.inferenceApiKeyEnv, "KIMI_API_KEY");
+  assert.equal(parsedFlags.inferenceApiKeyFile, "/tmp/kimi.key");
+
+  assert.throws(() =>
+    parseArgs(["node", "pin-daemon.mjs", "ensure", "--inference-auth-header", "basic"], {}),
+  );
+  assert.throws(() =>
+    parseArgs(["node", "pin-daemon.mjs", "ensure", "--inference-api-key-env", "bad-var"], {}),
+  );
+  assert.throws(() =>
+    parseArgs(["node", "pin-daemon.mjs", "ensure", "--inference-url", "http://example.com/v1"], {}),
+  );
+
+  // config.json saves non-secret inference fields and never stores API keys
+  const configFile = join(tmpDir, "config.json");
+  const secretVal = ["sk", "never", "persisted", "001"].join("-");
+  savePersistedConfig(
+    {
+      artifactMode: "all-to-one",
+      account: "default",
+      email: "",
+      inferenceUrl: "https://api.kimi.com/coding/",
+      inferenceModel: "kimi-for-coding",
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "KIMI_API_KEY",
+      inferenceApiKeyFile: "/tmp/kimi.key",
+      apiKey: secretVal,
+    },
+    configFile,
+  );
+  const rawSaved = readFileSync(configFile, "utf8");
+  assert.equal(rawSaved.includes(secretVal), false);
+  const loadedCfg = loadPersistedConfig(configFile);
+  assert.equal(loadedCfg.inferenceUrl, "https://api.kimi.com/coding");
+  assert.equal(loadedCfg.inferenceModel, "kimi-for-coding");
+  assert.equal(loadedCfg.inferenceAuthHeader, "bearer");
+  assert.equal(loadedCfg.inferenceApiKeyEnv, "KIMI_API_KEY");
+  assert.equal(loadedCfg.inferenceApiKeyFile, "/tmp/kimi.key");
+
+  // formatStatus backward compatibility when disabled vs detailed line when enabled
+  const offStatus = formatStatus(
+    {
+      ok: true,
+      pid: 100,
+      port: 43118,
+      account: "default",
+      pinArtifacts: true,
+      pinRc: true,
+      counts: { inference: 2, inference_custom: 0, artifacts: 1, artifacts_read: 0, artifacts_blocked: 0, rc: 0, rc_worker: 0, pass: 0 },
+      inferenceCustom: { enabled: false, origin: "", host: "", model: "", authHeader: "x-api-key", keyConfigured: false, keySource: "none" },
+    },
+    { port: 43118 },
+  );
+  assert.equal(offStatus.includes("Custom inference:"), false);
+  assert.equal(offStatus.includes("inference_custom="), false);
+
+  const onStatus = formatStatus(
+    {
+      ok: true,
+      pid: 100,
+      port: 43118,
+      account: "default",
+      pinArtifacts: true,
+      pinRc: true,
+      counts: { inference: 0, inference_custom: 4, artifacts: 0, artifacts_read: 0, artifacts_blocked: 0, rc: 0, rc_worker: 0, pass: 0 },
+      inferenceCustom: {
+        enabled: true,
+        origin: "https://api.kimi.com",
+        host: "api.kimi.com",
+        model: "kimi-for-coding",
+        authHeader: "x-api-key",
+        keyConfigured: true,
+        keySource: "env",
+      },
+    },
+    { port: 43118 },
+  );
+  assert.match(onStatus, /inference_custom=4/);
+  assert.match(onStatus, /Custom inference: api\.kimi\.com \| model=kimi-for-coding \| auth=x-api-key \| key=OK \(env\) \| requests=4/);
+
+  // --help documents inference flags, env vars, and models subcommand
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const helpRes = spawnSync(process.execPath, [daemonScript, "--help"], { encoding: "utf8" });
+  assert.equal(helpRes.status, 0);
+  for (const needle of [
+    "--inference-url",
+    "--inference-model",
+    "--inference-auth-header",
+    "--inference-api-key-env",
+    "--inference-api-key-file",
+    "PERSONAL_PIN_INFERENCE_URL",
+    "PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE",
+    "personal-pin models",
+    "--sync",
+    "--clear",
+  ]) {
+    assert.ok(helpRes.stdout.includes(needle), `Missing ${needle} in --help`);
+  }
+
+  // ensureRunning automatically restarts daemon when inference config changes
+  const stateDir = join(tmpDir, "state");
+  const livePort = await getFreePort();
+  const baseOpts = {
+    stateDir,
+    pidFile: join(stateDir, "daemon.pid"),
+    tokenFile: join(stateDir, "control.token"),
+    lockFile: join(stateDir, "daemon.lock"),
+    configFile: join(stateDir, "config.json"),
+  };
+  const prevStateEnv = process.env.PERSONAL_PIN_STATE_DIR;
+  process.env.PERSONAL_PIN_STATE_DIR = stateDir;
+  let lastPid = null;
+  t.after(async () => {
+    if (prevStateEnv === undefined) delete process.env.PERSONAL_PIN_STATE_DIR;
+    else process.env.PERSONAL_PIN_STATE_DIR = prevStateEnv;
+    if (lastPid) {
+      try {
+        process.kill(lastPid, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const p = await probeDaemonHealth(livePort, "", 150);
+        if (p.status === "offline") break;
+      }
+    }
+  });
+
+  const baseCfg = {
+    account: "default",
+    accountExplicit: true,
+    email: "",
+    emailExplicit: true,
+    port: livePort,
+    pinArtifacts: true,
+    artifactReadFallback: true,
+    artifactMode: "all-to-one",
+    artifactModeExplicit: true,
+    pinRc: true,
+    upstreamDirect: true,
+    upstreamProxyPort: 0,
+  };
+  const h1 = await ensureRunning(baseCfg, false, baseOpts);
+  lastPid = h1.pid;
+  assert.equal(h1.inferenceCustom.enabled, false);
+
+  const customPortUnused = await getFreePort();
+  const h2 = await ensureRunning(
+    {
+      ...baseCfg,
+      inferenceUrl: `http://127.0.0.1:${customPortUnused}/v1`,
+      inferenceUrlExplicit: true,
+      inferenceModel: "kimi-for-coding",
+      inferenceModelExplicit: true,
+    },
+    false,
+    baseOpts,
+  );
+  lastPid = h2.pid;
+  assert.notEqual(h2.pid, h1.pid);
+  assert.equal(h2.inferenceCustom.enabled, true);
+  assert.equal(h2.inferenceCustom.model, "kimi-for-coding");
+  assert.equal(loadPersistedConfig(baseOpts.configFile).inferenceModel, "kimi-for-coding");
+
+  // Changing inferenceModel triggers restart cleanly
+  const h3 = await ensureRunning(
+    {
+      ...baseCfg,
+      inferenceUrl: `http://127.0.0.1:${customPortUnused}/v1`,
+      inferenceUrlExplicit: true,
+      inferenceModel: "kimi-k2-thinking",
+      inferenceModelExplicit: true,
+    },
+    false,
+    baseOpts,
+  );
+  lastPid = h3.pid;
+  assert.notEqual(h3.pid, h2.pid);
+  assert.equal(h3.inferenceCustom.model, "kimi-k2-thinking");
+
+  // Clearing inferenceUrl back to "" turns feature OFF on restart
+  const h4 = await ensureRunning(
+    {
+      ...baseCfg,
+      inferenceUrl: "",
+      inferenceUrlExplicit: true,
+      inferenceModel: "",
+      inferenceModelExplicit: true,
+    },
+    false,
+    baseOpts,
+  );
+  lastPid = h4.pid;
+  assert.notEqual(h4.pid, h3.pid);
+  assert.equal(h4.inferenceCustom.enabled, false);
+});
+
+test("live createPinServer split-routing, secret isolation, model rewriting, SSE streaming, SSRF DNS protection, and fail-closed 503", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-infer-live-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pkiDir = join(tmpDir, "pki");
+  mkdirSync(pkiDir, { recursive: true });
+  const caKey = join(pkiDir, "ca.key");
+  const caCert = join(pkiDir, "ca.pem");
+  runOpenssl([
+    "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", caKey, "-out", caCert, "-days", "1", "-subj", "/CN=Custom-Test-CA",
+  ]);
+  const srvKey = join(pkiDir, "srv.key");
+  const srvCsr = join(pkiDir, "srv.csr");
+  const srvExt = join(pkiDir, "srv.ext");
+  const srvCert = join(pkiDir, "srv.pem");
+  writeFileSync(
+    srvExt,
+    [
+      "basicConstraints=CA:FALSE",
+      "keyUsage=digitalSignature,keyEncipherment",
+      "extendedKeyUsage=serverAuth",
+      "subjectAltName=DNS:api.anthropic.com,DNS:mcp-proxy.anthropic.com,DNS:custom.provider.test,DNS:localhost,IP:127.0.0.1",
+    ].join("\n") + "\n",
+  );
+  runOpenssl([
+    "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=api.anthropic.com",
+  ]);
+  runOpenssl([
+    "x509", "-req", "-in", srvCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial",
+    "-out", srvCert, "-days", "1", "-sha256", "-extfile", srvExt,
+  ]);
+  const pki = {
+    caCertPath: caCert,
+    caKeyPath: caKey,
+    caPem: readFileSync(caCert, "utf8"),
+    serverKey: readFileSync(srvKey),
+    serverCert: readFileSync(srvCert),
+  };
+
+  const credsPath = join(tmpDir, ".credentials.json");
+  const pinnedTok = ["pinned", "oauth", "secret", "111"].join("-");
+  const sessionTok = ["session", "oauth", "secret", "222"].join("-");
+  const customKey = ["sk", "custom", "endpoint", "777"].join("-");
+  writeCredsAtomic(credsPath, {
+    accessToken: pinnedTok,
+    refreshToken: ["pinned", "refresh", "111"].join("-"),
+    expiresAt: Date.now() + 8 * 3600 * 1000,
+    organizationUuid: "org-pinned-acct",
+  });
+
+  const anthropicReqs = [];
+  const anthropicServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      anthropicReqs.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: Buffer.concat(chunks).toString("utf8"),
+      });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ upstream: "anthropic", url: req.url }));
+    });
+  });
+  await new Promise((r) => anthropicServer.listen(0, "127.0.0.1", r));
+  const anthropicPort = anthropicServer.address().port;
+
+  const customReqs = [];
+  const customServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const bodyStr = Buffer.concat(chunks).toString("utf8");
+      customReqs.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: bodyStr,
+      });
+      if (req.url === "/coding/v1/messages" && bodyStr.includes('"stream":true')) {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        res.write('event: message_start\ndata: {"type":"message_start"}\n\n');
+        setTimeout(() => {
+          res.write('event: message_stop\ndata: {"type":"message_stop"}\n\n');
+          res.end();
+        }, 15);
+        return;
+      }
+      if (req.url?.startsWith("/coding/v1/models")) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ data: [{ id: "kimi-k2-thinking", display_name: "Kimi K2 Thinking" }] }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ upstream: "custom", url: req.url, body: bodyStr ? JSON.parse(bodyStr) : null }));
+    });
+  });
+  await new Promise((r) => customServer.listen(0, "127.0.0.1", r));
+  const customPort = customServer.address().port;
+
+  t.after(async () => {
+    anthropicServer.closeAllConnections?.();
+    customServer.closeAllConnections?.();
+    await Promise.all([
+      new Promise((r) => anthropicServer.close(r)),
+      new Promise((r) => customServer.close(r)),
+    ]);
+  });
+
+  // 1. Default OFF: POST /v1/messages and GET /v1/models go to Anthropic upstream
+  const offServer = await createPinServer(
+    { account: "personal", port: 0, inferenceUrl: "" },
+    {
+      certDir: join(tmpDir, "certs-off"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "off.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "mcp-proxy.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => offServer.close());
+  assert.equal(offServer.healthSnapshot().inferenceCustom.enabled, false);
+
+  const offMsg = await proxyHttpsRequest(offServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(offMsg.statusCode, 200);
+  assert.equal(JSON.parse(offMsg.body).upstream, "anthropic");
+  const offModels = await proxyHttpsRequest(offServer.port, pki.caPem, {
+    method: "GET",
+    path: "/v1/models",
+    headers: { Authorization: `Bearer ${sessionTok}` },
+  });
+  assert.equal(offModels.statusCode, 200);
+  assert.equal(JSON.parse(offModels.body).upstream, "anthropic");
+  assert.equal(customReqs.length, 0);
+  assert.equal(offServer.healthSnapshot().counts.inference_custom, 0);
+
+  // 2. Opt-in ON with split routing, x-api-key header, model rewriting + custom-ID passthrough, SSE, and isolation
+  anthropicReqs.length = 0;
+  customReqs.length = 0;
+  const keyFile = join(tmpDir, "custom.key");
+  writeFileSync(keyFile, `${customKey}\n`, { mode: 0o600 });
+  chmodSync(keyFile, 0o600);
+
+  const onServer = await createPinServer(
+    {
+      account: "personal",
+      port: 0,
+      inferenceUrl: "https://custom.provider.test/coding",
+      inferenceModel: "opus=kimi-k2-thinking,default=kimi-for-coding",
+      inferenceAuthHeader: "x-api-key",
+      inferenceApiKeyFile: keyFile,
+      pinArtifacts: true,
+      pinRc: true,
+    },
+    {
+      certDir: join(tmpDir, "certs-on"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "on.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "mcp-proxy.anthropic.com" },
+        "custom.provider.test": { host: "127.0.0.1", port: customPort, servername: "custom.provider.test" },
+      },
+    },
+  );
+  t.after(() => onServer.close());
+
+  const snap = onServer.healthSnapshot();
+  assert.equal(snap.inferenceCustom.enabled, true);
+  assert.equal(snap.inferenceCustom.keyConfigured, true);
+  assert.equal(snap.inferenceCustom.keySource, "file");
+  assert.equal(JSON.stringify(snap).includes(customKey), false);
+
+  // POST /v1/messages with Claude model -> rewritten via tier map, OAuth stripped, custom key injected
+  const customMsg = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages?beta=true",
+    headers: {
+      Authorization: `Bearer ${sessionTok}`,
+      "X-Organization-Uuid": "org-session",
+      "X-Trusted-Device-Token": ["dev", "sess", "001"].join("-"),
+      "X-Anthropic-Billing-Header": "cc-billing",
+      Cookie: "session=secret",
+      "Anthropic-Beta": "oauth-2025-04-20, claude-code-20250219, interleaved-thinking-2025-05-14",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ model: "claude-opus-4-6", messages: [{ role: "user", content: "hi" }] }),
+  });
+  assert.equal(customMsg.statusCode, 200);
+  assert.equal(anthropicReqs.length, 0);
+  assert.equal(customReqs.length, 1);
+  assert.equal(customReqs[0].url, "/coding/v1/messages?beta=true");
+  assert.equal(customReqs[0].headers["x-api-key"], customKey);
+  assert.equal(customReqs[0].headers.authorization, undefined);
+  assert.equal(customReqs[0].headers["x-organization-uuid"], undefined);
+  assert.equal(customReqs[0].headers["x-trusted-device-token"], undefined);
+  assert.equal(customReqs[0].headers["x-anthropic-billing-header"], undefined);
+  assert.equal(customReqs[0].headers.cookie, undefined);
+  assert.equal(customReqs[0].headers["anthropic-beta"], "claude-code-20250219,interleaved-thinking-2025-05-14");
+  assert.equal(customReqs[0].headers.host, "custom.provider.test");
+  assert.equal(JSON.parse(customReqs[0].body).model, "kimi-k2-thinking");
+
+  // POST /v1/messages with custom /model ID -> preserved untouched!
+  const passthroughMsg = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "glm-4.7", messages: [] }),
+  });
+  assert.equal(passthroughMsg.statusCode, 200);
+  assert.equal(JSON.parse(customReqs.at(-1).body).model, "glm-4.7");
+
+  // POST /v1/messages/count_tokens -> custom endpoint
+  const countTokRes = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages/count_tokens",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(countTokRes.statusCode, 200);
+  assert.equal(customReqs.at(-1).url, "/coding/v1/messages/count_tokens");
+  assert.equal(JSON.parse(customReqs.at(-1).body).model, "kimi-for-coding");
+
+  // SSE streaming from custom endpoint
+  const sseRes = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", stream: true, messages: [] }),
+  });
+  assert.equal(sseRes.statusCode, 200);
+  assert.match(sseRes.body, /message_start/);
+  assert.match(sseRes.body, /message_stop/);
+
+  // GET /v1/models and GET /v1/models/* -> custom endpoint with OAuth stripped
+  const customModelsRes = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "GET",
+    path: "/v1/models",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Anthropic-Beta": "oauth-2025-04-20" },
+  });
+  assert.equal(customModelsRes.statusCode, 200);
+  assert.equal(customReqs.at(-1).url, "/coding/v1/models");
+  assert.equal(customReqs.at(-1).headers.authorization, undefined);
+  assert.equal(customReqs.at(-1).headers["anthropic-beta"], undefined);
+  assert.equal(customReqs.at(-1).headers["x-api-key"], customKey);
+  assert.equal(anthropicReqs.length, 0);
+
+  // Non-inference routes (/api/claude_code/*, /v1/sessions*, /v1/oauth/*) go ONLY to Anthropic and NEVER get customKey!
+  for (const [routePath, expectedAuth] of [
+    ["/api/claude_code/check", `Bearer ${sessionTok}`],
+    ["/v1/oauth/token", `Bearer ${sessionTok}`],
+    ["/v1/sessions/sess_1", `Bearer ${pinnedTok}`],
+    ["/v1/environments/bridge", `Bearer ${pinnedTok}`],
+  ]) {
+    const r = await proxyHttpsRequest(onServer.port, pki.caPem, {
+      method: "GET",
+      path: routePath,
+      headers: { Authorization: `Bearer ${sessionTok}` },
+    });
+    assert.equal(r.statusCode, 200);
+    assert.equal(JSON.parse(r.body).upstream, "anthropic");
+    const lastAnthropic = anthropicReqs.at(-1);
+    assert.equal(lastAnthropic.url, routePath);
+    assert.equal(lastAnthropic.headers.authorization, expectedAuth);
+    assert.equal(lastAnthropic.headers["x-api-key"], undefined);
+  }
+  const afterHealth = onServer.healthSnapshot();
+  assert.equal(afterHealth.counts.inference, 0);
+  assert.equal(afterHealth.counts.inference_custom, 5);
+
+  // Oversized JSON body (>16MB, both Content-Length and chunked) fails closed with 413 when model rewriting is active
+  const oversizeBuf = Buffer.alloc(16 * 1024 * 1024 + 512, 0x20);
+  const bigRes = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: {
+      Authorization: `Bearer ${sessionTok}`,
+      "Content-Type": "application/json",
+      "Content-Length": String(oversizeBuf.length),
+    },
+    body: oversizeBuf,
+  });
+  assert.equal(bigRes.statusCode, 413);
+  assert.equal(JSON.parse(bigRes.body).error.type, "request_too_large");
+
+  const bigChunkedRes = await proxyHttpsRequest(onServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: {
+      Authorization: `Bearer ${sessionTok}`,
+      "Content-Type": "application/json",
+      "Transfer-Encoding": "chunked",
+    },
+    body: oversizeBuf,
+  });
+  assert.equal(bigChunkedRes.statusCode, 413);
+  assert.equal(JSON.parse(bigChunkedRes.body).error.type, "request_too_large");
+
+  // 3. Bearer auth mode live check + fail-closed 503 when key missing on external HTTPS (never falls back to Anthropic)
+  const bearerProxy = await createPinServer(
+    {
+      account: "personal",
+      port: 0,
+      inferenceUrl: "https://custom.provider.test/coding",
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "CUSTOM_BEARER_KEY",
+    },
+    {
+      certDir: join(tmpDir, "certs-bearer"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "bearer.log"),
+      disableUpstreamProxy: true,
+      env: { CUSTOM_BEARER_KEY: customKey },
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "api.anthropic.com" },
+        "custom.provider.test": { host: "127.0.0.1", port: customPort, servername: "custom.provider.test" },
+      },
+    },
+  );
+  t.after(() => bearerProxy.close());
+  const bearerMsg = await proxyHttpsRequest(bearerProxy.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(bearerMsg.statusCode, 200);
+  assert.equal(customReqs.at(-1).headers.authorization, `Bearer ${customKey}`);
+  assert.equal(customReqs.at(-1).headers["x-api-key"], undefined);
+
+  const beforeFailCount = anthropicReqs.length;
+  const missingKeyServer = await createPinServer(
+    {
+      account: "personal",
+      port: 0,
+      inferenceUrl: "https://custom.provider.test/v1",
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "UNSET_CUSTOM_KEY_FOR_TEST",
+    },
+    {
+      certDir: join(tmpDir, "certs-missing"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "missing.log"),
+      disableUpstreamProxy: true,
+      env: {},
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "api.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => missingKeyServer.close());
+  assert.equal(missingKeyServer.healthSnapshot().inferenceCustom.keyConfigured, false);
+  const fail503 = await proxyHttpsRequest(missingKeyServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(fail503.statusCode, 503);
+  assert.equal(JSON.parse(fail503.body).error.type, "configuration_error");
+  assert.equal(anthropicReqs.length, beforeFailCount);
+
+  // 4. Keyless loopback HTTP works and receives no OAuth headers
+  const lbReqs = [];
+  const lbHttpServer = http.createServer((req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      lbReqs.push({ url: req.url, headers: { ...req.headers }, body: Buffer.concat(chunks).toString("utf8") });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true }));
+    });
+  });
+  await new Promise((r) => lbHttpServer.listen(0, "127.0.0.1", r));
+  const lbPort = lbHttpServer.address().port;
+  t.after(() => new Promise((r) => lbHttpServer.close(r)));
+
+  const lbProxy = await createPinServer(
+    {
+      account: "personal",
+      port: 0,
+      inferenceUrl: `http://127.0.0.1:${lbPort}/v1`,
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "UNSET_KEY_FOR_LB",
+    },
+    {
+      certDir: join(tmpDir, "certs-lb"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "lb.log"),
+      disableUpstreamProxy: true,
+      env: {},
+    },
+  );
+  t.after(() => lbProxy.close());
+  const lbRes = await proxyHttpsRequest(lbProxy.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(lbRes.statusCode, 200);
+  assert.equal(lbReqs[0].url, "/v1/messages");
+  assert.equal(lbReqs[0].headers.authorization, undefined);
+  assert.equal(lbReqs[0].headers["x-api-key"], undefined);
+
+  // 5. DNS rebinding SSRF check rejects IMDS/private resolved IP on non-loopback HTTPS before connecting
+  const ssrfProxy = await createPinServer(
+    {
+      account: "personal",
+      port: 0,
+      inferenceUrl: "https://rebind.example.test/v1",
+      inferenceApiKeyEnv: "REBIND_TEST_KEY",
+    },
+    {
+      certDir: join(tmpDir, "certs-ssrf"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      credsPath,
+      configFile: null,
+      logFile: join(tmpDir, "ssrf.log"),
+      disableUpstreamProxy: true,
+      env: { REBIND_TEST_KEY: customKey },
+      dnsLookupFn: async () => [{ address: "169.254.169.254", family: 4 }],
+    },
+  );
+  t.after(() => ssrfProxy.close());
+  const ssrfRes = await proxyHttpsRequest(ssrfProxy.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${sessionTok}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(ssrfRes.statusCode, 403);
+  assert.equal(JSON.parse(ssrfRes.body).error.type, "forbidden_error");
+});
+
+test("personal-pin models parsing, /v1/models discovery, 404 fallback, --sync backup/idempotency/--replace, and --clear", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-models-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  // 1. parseModelsListResponse & extractFallbackModelsFromSpec
+  assert.deepEqual(
+    parseModelsListResponse({
+      data: [
+        { id: "kimi-k2-thinking", display_name: "Kimi K2 Thinking" },
+        { id: "kimi-for-coding" },
+      ],
+    }),
+    [
+      { id: "kimi-k2-thinking", label: "Kimi K2 Thinking", description: "" },
+      { id: "kimi-for-coding", label: "kimi-for-coding", description: "" },
+    ],
+  );
+  assert.deepEqual(
+    parseModelsListResponse({
+      models: [{ name: "glm-4.7", description: "GLM 4.7" }],
+    }),
+    [{ id: "glm-4.7", label: "glm-4.7", description: "GLM 4.7" }],
+  );
+  assert.deepEqual(extractFallbackModelsFromSpec("opus=k2,sonnet=k1,default=k1"), [
+    { id: "k2", label: "k2", description: "" },
+    { id: "k1", label: "k1", description: "" },
+  ]);
+
+  // 2. Live HTTP loopback mock for models list + 404 fallback
+  let return404 = false;
+  const modelReqs = [];
+  const customModelsSrv = http.createServer((req, res) => {
+    modelReqs.push({ url: req.url, headers: { ...req.headers } });
+    if (return404) {
+      res.writeHead(404, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: "not_found" }));
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(
+      JSON.stringify({
+        data: [
+          { id: "kimi-k2-thinking", display_name: "Kimi K2 Thinking" },
+          { id: "kimi-for-coding", display_name: "Kimi Coding" },
+          { id: "other-model", display_name: "Other Model" },
+        ],
+      }),
+    );
+  });
+  await new Promise((r) => customModelsSrv.listen(0, "127.0.0.1", r));
+  const mPort = customModelsSrv.address().port;
+  t.after(() => new Promise((r) => customModelsSrv.close(r)));
+
+  const settingsPath = join(tmpDir, ".claude", "settings.json");
+  mkdirSync(dirname(settingsPath), { recursive: true });
+  writeFileSync(
+    settingsPath,
+    JSON.stringify({
+      theme: "dark",
+      modelPicker: {
+        options: [{ model: "user-owned-model", label: "User Owned", description: "Manual entry", behavesAs: "claude-opus-4-6" }],
+      },
+    }),
+    { mode: 0o600 },
+  );
+
+  const testBearer = ["sk", "models", "bearer", "321"].join("-");
+  const fetched = await fetchCustomModels(
+    {
+      inferenceUrl: `http://127.0.0.1:${mPort}/v1`,
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "MODELS_TEST_KEY",
+    },
+    { env: { MODELS_TEST_KEY: testBearer } },
+  );
+  assert.equal(fetched.models.length, 3);
+  assert.equal(modelReqs[0].url, "/v1/models");
+  assert.equal(modelReqs[0].headers.authorization, `Bearer ${testBearer}`);
+
+  // --sync with filter + backup + user option preservation + idempotency
+  const outBuf = [];
+  const syncRes1 = await runModelsCommand(
+    {
+      cmd: "models",
+      inferenceUrl: `http://127.0.0.1:${mPort}/v1`,
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "MODELS_TEST_KEY",
+      modelsSync: true,
+      modelsFilter: "kimi",
+      modelsBehavesAs: "claude-sonnet-4-6",
+      modelsSettingsPath: settingsPath,
+      json: true,
+    },
+    { env: { HOME: tmpDir, MODELS_TEST_KEY: testBearer }, configFile: null, writeOut: (s) => outBuf.push(s) },
+  );
+  assert.equal(syncRes1.syncedCount, 2);
+  assert.equal(syncRes1.replaceBuiltInOptions, false);
+  assert.ok(syncRes1.backupPath && existsSync(syncRes1.backupPath));
+  assert.equal(statSync(syncRes1.backupPath).mode & 0o777, 0o600);
+
+  const afterSync1 = JSON.parse(readFileSync(settingsPath, "utf8"));
+  assert.equal(afterSync1.theme, "dark");
+  assert.equal(afterSync1.modelPicker.replaceBuiltInOptions, false);
+  assert.equal(afterSync1.modelPicker.options.length, 3);
+  assert.equal(afterSync1.modelPicker.options[0].model, "user-owned-model");
+  assert.equal(afterSync1.modelPicker.options[1].description, `Custom via 127.0.0.1:${mPort} [personal-pin]`);
+  assert.equal(afterSync1.modelPicker.options[1].behavesAs, "claude-sonnet-4-6");
+
+  // Re-running --sync with --replace is idempotent and sets replaceBuiltInOptions: true
+  const syncRes2 = await runModelsCommand(
+    {
+      cmd: "models",
+      inferenceUrl: `http://127.0.0.1:${mPort}/v1`,
+      modelsSync: true,
+      modelsReplace: true,
+      modelsFilter: "kimi",
+      modelsBehavesAs: "claude-opus-4-6",
+      modelsSettingsPath: settingsPath,
+    },
+    { env: { HOME: tmpDir, MODELS_TEST_KEY: testBearer }, configFile: null, writeOut: () => {} },
+  );
+  assert.equal(syncRes2.syncedCount, 2);
+  const afterSync2 = JSON.parse(readFileSync(settingsPath, "utf8"));
+  assert.equal(afterSync2.modelPicker.replaceBuiltInOptions, true);
+  assert.equal(afterSync2.modelPicker.options.length, 3);
+  assert.equal(afterSync2.modelPicker.options[1].behavesAs, "claude-opus-4-6");
+
+  // 404 fallback to inferenceModel
+  return404 = true;
+  const fallbackRes = await runModelsCommand(
+    {
+      cmd: "models",
+      inferenceUrl: `http://127.0.0.1:${mPort}/v1`,
+      inferenceModel: "opus=kimi-k2-thinking,default=kimi-for-coding",
+      modelsSync: true,
+      modelsBehavesAs: "claude-sonnet-4-6",
+      modelsSettingsPath: settingsPath,
+    },
+    { env: { HOME: tmpDir }, configFile: null, writeOut: () => {} },
+  );
+  assert.equal(fallbackRes.source, "inferenceModel_fallback");
+  assert.equal(fallbackRes.syncedCount, 2);
+
+  // --clear removes [personal-pin] rows while preserving user rows
+  const clearRes1 = await runModelsCommand(
+    { cmd: "models", modelsClear: true, modelsSettingsPath: settingsPath },
+    { env: { HOME: tmpDir }, configFile: null, writeOut: () => {} },
+  );
+  assert.equal(clearRes1.clearedCount, 2);
+  assert.equal(clearRes1.remainingCount, 1);
+  const afterClear1 = JSON.parse(readFileSync(settingsPath, "utf8"));
+  assert.equal(afterClear1.modelPicker.options.length, 1);
+  assert.equal(afterClear1.modelPicker.options[0].model, "user-owned-model");
+
+  // --clear deletes modelPicker completely when no options remain
+  const clearAllPath = join(tmpDir, "only-pin-settings.json");
+  syncModelsToSettings({
+    settingsPath: clearAllPath,
+    models: [{ id: "glm-4.7", label: "GLM 4.7" }],
+    host: "open.bigmodel.cn",
+  });
+  const clearRes2 = clearModelsFromSettings({ settingsPath: clearAllPath });
+  assert.equal(clearRes2.clearedCount, 1);
+  assert.equal(clearRes2.remainingCount, 0);
+  const afterClear2 = JSON.parse(readFileSync(clearAllPath, "utf8"));
+  assert.equal("modelPicker" in afterClear2, false);
+});
+
+test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, status badge, ANTHROPIC_CUSTOM_MODEL_OPTION, and /personal-pin models", async () => {
+  // 1. Flag forwarding + /rc conflict warning + auto ANTHROPIC_CUSTOM_MODEL_OPTION* + status badge
+  const hCustom = createHookHarness(
+    {
+      targetAccount: "personal",
+      targetEmail: "pin@example.com",
+      proxyPort: 43118,
+      inferenceUrl: "https://api.kimi.com/coding",
+      inferenceModel: "kimi-for-coding",
+      inferenceAuthHeader: "bearer",
+      inferenceApiKeyEnv: "KIMI_KEY",
+    },
+    {
+      env: {
+        ANTHROPIC_BASE_URL: "https://api.kimi.com/coding",
+        ANTHROPIC_API_KEY: ["sk", "conflict", "001"].join("-"),
+      },
+      processRun: async (argv) => {
+        if (argv.includes("models")) {
+          return { exitCode: 0, stdout: "[personal-pin] Synced 2 custom model(s).", stderr: "" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            ok: true,
+            caTrusted: true,
+            artifactMode: "all-to-one",
+            inferenceCustom: {
+              enabled: true,
+              origin: "https://api.kimi.com",
+              host: "api.kimi.com",
+              model: "kimi-for-coding",
+              authHeader: "bearer",
+              keyConfigured: true,
+              keySource: "env",
+            },
+          }),
+          stderr: "",
+        };
+      },
+    },
+  );
+  await hCustom.handlers.get("session.start")(hCustom.$, {}, async () => ({}));
+  assert.deepEqual(hCustom.runCalls[0], [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "ensure",
+    "--json",
+    "--account",
+    "personal",
+    "--email",
+    "pin@example.com",
+    "--port",
+    "43118",
+    "--pin-artifacts",
+    "1",
+    "--artifact-read-fallback",
+    "1",
+    "--pin-rc",
+    "1",
+    "--inference-url",
+    "https://api.kimi.com/coding",
+    "--inference-model",
+    "kimi-for-coding",
+    "--inference-auth-header",
+    "bearer",
+    "--inference-api-key-env",
+    "KIMI_KEY",
+    "--inference-api-key-file",
+    "",
+  ]);
+  assert.equal(hCustom.statuses.at(-1), "personal-pin: pin@example.com · all-to-one · llm:api.kimi.com (kimi-for-coding)");
+  assert.ok(hCustom.toasts.some((t) => /ANTHROPIC_BASE_URL.*ANTHROPIC_API_KEY.*hides \/rc/.test(t.msg)));
+  assert.ok(hCustom.logs.some((l) => l.opts?.to === "transcript" && /hides \/rc/.test(l.msg)));
+  assert.equal(hCustom.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION"), "kimi-for-coding");
+  assert.equal(hCustom.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION_NAME"), "kimi-for-coding");
+  assert.equal(hCustom.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION"), "Custom inference via api.kimi.com");
+
+  // 2. Missing key on external endpoint shows llm:!key + toast warning; keyless loopback stays quiet
+  const hMissingKey = createHookHarness(
+    { targetAccount: "default", inferenceUrl: "https://api.kimi.com/coding" },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          caTrusted: true,
+          artifactMode: "all-to-one",
+          inferenceCustom: {
+            enabled: true,
+            origin: "https://api.kimi.com",
+            host: "api.kimi.com",
+            model: "",
+            authHeader: "x-api-key",
+            keyConfigured: false,
+            keySource: "none",
+          },
+        }),
+        stderr: "",
+      }),
+    },
+  );
+  await hMissingKey.handlers.get("session.start")(hMissingKey.$, {}, async () => ({}));
+  assert.equal(hMissingKey.statuses.at(-1), "personal-pin: default · all-to-one · llm:!key");
+  assert.ok(hMissingKey.toasts.some((t) => /fail closed \(HTTP 503\)/.test(t.msg)));
+  assert.equal(hMissingKey.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION"), undefined);
+
+  const hLoopback = createHookHarness(
+    { targetAccount: "default", inferenceUrl: "http://127.0.0.1:4000/v1" },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          caTrusted: true,
+          artifactMode: "all-to-one",
+          inferenceCustom: {
+            enabled: true,
+            origin: "http://127.0.0.1:4000",
+            host: "127.0.0.1:4000",
+            model: "",
+            authHeader: "x-api-key",
+            keyConfigured: false,
+            keySource: "none",
+          },
+        }),
+        stderr: "",
+      }),
+    },
+  );
+  await hLoopback.handlers.get("session.start")(hLoopback.$, {}, async () => ({}));
+  assert.equal(hLoopback.toasts.length, 0);
+  assert.equal(hLoopback.statuses.at(-1), "personal-pin: default · all-to-one · llm:127.0.0.1:4000");
+
+  // 3. /personal-pin models command forwarding and validation
+  const resSync = await hCustom.handlers.get("command.run")(hCustom.$, {
+    args: "models --sync --replace --behaves-as claude-sonnet-4-6",
+  });
+  assert.equal(resSync.text, "[personal-pin] Synced 2 custom model(s).");
+  assert.deepEqual(hCustom.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "models",
+    "--sync",
+    "--replace",
+    "--behaves-as",
+    "claude-sonnet-4-6",
+    "--port",
+    "43118",
+    "--inference-url",
+    "https://api.kimi.com/coding",
+    "--inference-model",
+    "kimi-for-coding",
+    "--inference-auth-header",
+    "bearer",
+    "--inference-api-key-env",
+    "KIMI_KEY",
+    "--inference-api-key-file",
+    "",
+  ]);
+
+  const badModels = await hCustom.handlers.get("command.run")(hCustom.$, { args: "models --bogus" });
+  assert.match(badModels.text, /Unsupported argument/);
+
+  const parsedBad = parsePluginConfig({ inferenceApiKeyEnv: "bad-env" });
+  assert.match(parsedBad.configError, /Invalid inferenceApiKeyEnv/);
+  assert.equal(formatStatusBadge(parsePluginConfig({ targetAccount: "default" }), "all-to-one", null), "personal-pin: default · all-to-one");
 });
