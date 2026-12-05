@@ -1,6 +1,6 @@
 # personal-pin
 
-Use Claude Code with a work or client account while keeping all your Artifacts (`/artifacts`, `Claude_Docs`) and Remote Control (`/rc`, `rc`) consolidated on your personal Claude account — without burning personal inference quota or hitting cross-org thinking errors.
+Use Claude Code with a work or client account while keeping all your Artifacts (`/artifacts`, `Claude_Docs`) and Remote Control (`/rc`, `rc`) consolidated on your personal Claude account — without burning personal usage limits or causing thinking-signature mismatches between accounts.
 
 `personal-pin` runs a selective local MITM proxy (`127.0.0.1:43118`) and Claude Code hook module: inference (`POST /v1/messages`) stays untouched on the active session account, while Artifact and Remote Control routes are pinned to your configured `targetAccount`.
 
@@ -61,6 +61,10 @@ Also available: `/personal-pin mode [mode]`, `/personal-pin trust-ca`, `/persona
 - **`all-to-all`** — reads fall back across accounts on `403`/`404`; writes stay on the active session account.
 - **`one-to-one`** — both reads and writes use only `targetAccount` with no fallback.
 - **`off`** — pass-through for all Artifact routes on the active session account.
+
+> **How to tell it's working**
+> 1. **Live status line under the prompt:** Look directly below the Claude Code prompt for `personal-pin: <account> · all-to-one` (updates live when you switch modes with `/personal-pin <mode>`, or shows `personal-pin: setup needed (/personal-pin setup)` before the local CA is trusted).
+> 2. **Live route counters:** Run `/personal-pin status` inside Claude Code to inspect real-time `inference`, `artifacts`, and `rc` request counters.
 
 ## Support & Requirements
 

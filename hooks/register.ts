@@ -53,8 +53,13 @@ type ParsedPluginConfig = {
   targetLabel: string;
 };
 
+const STATUS_INACTIVE = "personal-pin: inactive (/personal-pin status)";
+const STATUS_SETUP_NEEDED = "personal-pin: setup needed (/personal-pin setup)";
+
 type RuntimeState = {
   nodeBin: string;
+  proxyActive: boolean;
+  activeMode: string;
 };
 
 function sanitizeOneLine(value: string): string {
@@ -82,6 +87,40 @@ function normalizeArtifactMode(raw: unknown): string | null {
   const key = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
   if (!key) return null;
   return MODE_ALIASES[key] ?? null;
+}
+
+function canonicalModeFromCommand(parts: readonly string[]): string | null {
+  if (parts.length === 1) {
+    return normalizeArtifactMode(parts[0]);
+  }
+  if (parts.length === 2) {
+    const head = (parts[0] || "").toLowerCase();
+    if (head === "mode" || head === "modo") {
+      return normalizeArtifactMode(parts[1]);
+    }
+  }
+  return null;
+}
+
+function formatStatusBadge(cfg: ParsedPluginConfig, mode: string): string {
+  const targetShort = sanitizeOneLine(cfg.targetEmail || cfg.targetAccount);
+  if (mode === "off") {
+    return cfg.pinRemoteControl ? `personal-pin: ${targetShort} · off (rc pinned)` : "personal-pin: off";
+  }
+  return `personal-pin: ${targetShort} · ${mode}`;
+}
+
+function setPluginStatus($: CoreEngineInterface, text: string | undefined): void {
+  try {
+    $.ui.status(text);
+  } catch {
+    // Minimal mocks or surfaces without ui.status support must never break hook execution.
+  }
+}
+
+function markProxyInactive($: CoreEngineInterface, runtimeState: RuntimeState): void {
+  runtimeState.proxyActive = false;
+  setPluginStatus($, STATUS_INACTIVE);
 }
 
 function isNotFoundError(err: unknown): boolean {
@@ -349,12 +388,14 @@ async function runTextCommand(
   label: string,
   args: readonly string[],
   onSuccess?: (res: ProcessRunResult, daemonPath: string) => Promise<string | void>,
+  onFailure?: () => void,
 ): Promise<CommandRunResult> {
   const daemonPath = `${$.plugin.root}/bin/pin-daemon.mjs`;
   try {
     const res = await runDaemon($, daemonPath, args, runtimeState);
     const output = (res.stdout || res.stderr || "").trim();
     if (res.exitCode !== 0) {
+      onFailure?.();
       return { text: output || `[personal-pin] Command "${label}" failed with exit code ${res.exitCode}.` };
     }
     if (onSuccess) {
@@ -363,6 +404,7 @@ async function runTextCommand(
     }
     return { text: output || "[personal-pin] No response from daemon." };
   } catch (err) {
+    onFailure?.();
     const errMsg = `[personal-pin] Failed to run "${label}": ${sanitizeOneLine(String(err))}`;
     $.ui.log(errMsg, { to: "debug" });
     return { text: errMsg };
@@ -378,8 +420,12 @@ function triggerRemoteControl($: CoreEngineInterface): void {
 }
 
 export const register: Register = (on, options) => {
-  const runtimeState: RuntimeState = { nodeBin: "node" };
   const cfg = parsePluginConfig(options);
+  const runtimeState: RuntimeState = {
+    nodeBin: "node",
+    proxyActive: false,
+    activeMode: cfg.effectiveArtifactMode || "all-to-one",
+  };
 
   on("session.start", async ($, event, next) => {
     await $.command.register({
@@ -389,6 +435,7 @@ export const register: Register = (on, options) => {
     });
 
     if (cfg.configError) {
+      markProxyInactive($, runtimeState);
       const msg = `[personal-pin] Invalid plugin configuration: ${cfg.configError}`;
       $.ui.toast(msg, { timeoutMs: 8000 });
       $.ui.log(msg, { to: "transcript" });
@@ -399,6 +446,7 @@ export const register: Register = (on, options) => {
     try {
       const res = await runDaemon($, daemonPath, buildLifecycleArgs(cfg, "ensure", true), runtimeState);
       if (res.exitCode !== 0) {
+        markProxyInactive($, runtimeState);
         const detail = sanitizeOneLine(res.stderr || res.stdout || `exit code ${res.exitCode}`);
         const msg = `[personal-pin] Failed to start local proxy on 127.0.0.1:${cfg.proxyPort}: ${detail}`;
         $.ui.toast(msg, { timeoutMs: 8000 });
@@ -408,6 +456,7 @@ export const register: Register = (on, options) => {
 
       const health = parseHealthJson(res.stdout);
       if (!health || health.ok !== true) {
+        markProxyInactive($, runtimeState);
         const msg = `[personal-pin] Local proxy health check failed on 127.0.0.1:${cfg.proxyPort}; proxy environment variables were not set.`;
         $.ui.toast(msg, { timeoutMs: 8000 });
         $.ui.log(msg, { to: "transcript" });
@@ -416,11 +465,19 @@ export const register: Register = (on, options) => {
 
       const trust = await applyProxyEnvIfTrusted($, cfg, health);
       if (!trust.trusted) {
+        runtimeState.proxyActive = false;
+        setPluginStatus($, STATUS_SETUP_NEEDED);
         const caMsg = `[personal-pin] Local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node ${shellQuote(daemonPath)} setup --shell (or /personal-pin setup), then restart Claude Code.`;
         $.ui.toast(caMsg, { timeoutMs: 8000 });
         $.ui.log(caMsg, { to: "transcript" });
+      } else {
+        runtimeState.proxyActive = true;
+        runtimeState.activeMode =
+          normalizeArtifactMode(health.artifactMode) || cfg.effectiveArtifactMode || "all-to-one";
+        setPluginStatus($, formatStatusBadge(cfg, runtimeState.activeMode));
       }
     } catch (err) {
+      markProxyInactive($, runtimeState);
       const msg = `[personal-pin] Failed to start local proxy: ${sanitizeOneLine(String(err))}`;
       $.ui.toast(msg, { timeoutMs: 8000 });
       $.ui.log(msg, { to: "transcript" });
@@ -486,6 +543,16 @@ export const register: Register = (on, options) => {
       return { text: `[personal-pin] Invalid plugin configuration: ${cfg.configError}` };
     }
 
+    const applyCommandModeStatus = async () => {
+      const nextMode = canonicalModeFromCommand(parts);
+      if (nextMode) {
+        runtimeState.activeMode = nextMode;
+        if (runtimeState.proxyActive) {
+          setPluginStatus($, formatStatusBadge(cfg, runtimeState.activeMode));
+        }
+      }
+    };
+
     if (headRaw === "mode" || headRaw === "modo") {
       if (parts.length > 2) {
         return {
@@ -503,7 +570,7 @@ export const register: Register = (on, options) => {
         modeArgs.push(canonical);
       }
       modeArgs.push("--port", String(cfg.proxyPort));
-      return runTextCommand($, runtimeState, "mode", modeArgs);
+      return runTextCommand($, runtimeState, "mode", modeArgs, applyCommandModeStatus);
     }
 
     const directMode = normalizeArtifactMode(headRaw);
@@ -513,7 +580,13 @@ export const register: Register = (on, options) => {
           text: `[personal-pin] Unexpected extra arguments after mode "${sanitizeOneLine(parts[0] || "")}".\n\n${COMMAND_USAGE}`,
         };
       }
-      return runTextCommand($, runtimeState, directMode, [directMode, "--port", String(cfg.proxyPort)]);
+      return runTextCommand(
+        $,
+        runtimeState,
+        directMode,
+        [directMode, "--port", String(cfg.proxyPort)],
+        applyCommandModeStatus,
+      );
     }
 
     if (
@@ -535,17 +608,31 @@ export const register: Register = (on, options) => {
     }
 
     if (headRaw === "restart") {
-      return runTextCommand($, runtimeState, "restart", buildLifecycleArgs(cfg, "restart", true), async (res, daemonPath) => {
-        const health = parseHealthJson(res.stdout);
-        if (!health || health.ok !== true) {
-          return `[personal-pin] Local proxy health check failed on 127.0.0.1:${cfg.proxyPort}; proxy environment variables were not set.`;
-        }
-        const trust = await applyProxyEnvIfTrusted($, cfg, health);
-        if (!trust.trusted) {
-          return `[personal-pin] Daemon restarted on ${cfg.proxyUrl}, but local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node ${shellQuote(daemonPath)} setup --shell (or /personal-pin setup), then restart Claude Code.`;
-        }
-        return `[personal-pin] Daemon restarted and active on ${cfg.proxyUrl} (${cfg.targetLabel}).`;
-      });
+      return runTextCommand(
+        $,
+        runtimeState,
+        "restart",
+        buildLifecycleArgs(cfg, "restart", true),
+        async (res, daemonPath) => {
+          const health = parseHealthJson(res.stdout);
+          if (!health || health.ok !== true) {
+            markProxyInactive($, runtimeState);
+            return `[personal-pin] Local proxy health check failed on 127.0.0.1:${cfg.proxyPort}; proxy environment variables were not set.`;
+          }
+          const trust = await applyProxyEnvIfTrusted($, cfg, health);
+          if (!trust.trusted) {
+            runtimeState.proxyActive = false;
+            setPluginStatus($, STATUS_SETUP_NEEDED);
+            return `[personal-pin] Daemon restarted on ${cfg.proxyUrl}, but local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node ${shellQuote(daemonPath)} setup --shell (or /personal-pin setup), then restart Claude Code.`;
+          }
+          runtimeState.proxyActive = true;
+          runtimeState.activeMode =
+            normalizeArtifactMode(health.artifactMode) || runtimeState.activeMode || cfg.effectiveArtifactMode || "all-to-one";
+          setPluginStatus($, formatStatusBadge(cfg, runtimeState.activeMode));
+          return `[personal-pin] Daemon restarted and active on ${cfg.proxyUrl} (${cfg.targetLabel}).`;
+        },
+        () => markProxyInactive($, runtimeState),
+      );
     }
 
     const actionArgs =

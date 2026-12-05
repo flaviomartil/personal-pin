@@ -2740,6 +2740,7 @@ function createHookHarness(options = {}, overrides = {}) {
   const registeredCommands = [];
   const toasts = [];
   const logs = [];
+  const statuses = [];
   const runCalls = [];
   const commandRunCalls = [];
 
@@ -2775,11 +2776,30 @@ function createHookHarness(options = {}, overrides = {}) {
         if (overrides.throwOnUiLog) throw new Error("ui.log unavailable");
         logs.push({ msg, opts });
       },
+      ...(overrides.omitUiStatus
+        ? {}
+        : {
+            status: (text) => {
+              if (overrides.throwOnUiStatus) throw new Error("ui.status unavailable");
+              statuses.push(text);
+            },
+          }),
     },
   };
 
   registerPluginHooks(on, options);
-  return { handlers, catchHandlers, $, envMap, registeredCommands, toasts, logs, runCalls, commandRunCalls };
+  return {
+    handlers,
+    catchHandlers,
+    $,
+    envMap,
+    registeredCommands,
+    toasts,
+    logs,
+    statuses,
+    runCalls,
+    commandRunCalls,
+  };
 }
 
 test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--email, fails closed on startup errors, and skips proxy until CA is trusted", async () => {
@@ -2836,6 +2856,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     "[personal-pin] Local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node '/plugin-root/bin/pin-daemon.mjs' setup --shell (or /personal-pin setup), then restart Claude Code.";
   assert.ok(hUntrusted.toasts.some((t) => t.msg === expectedUntrustedMsg && t.opts?.timeoutMs === 8000));
   assert.ok(hUntrusted.logs.some((l) => l.msg === expectedUntrustedMsg && l.opts?.to === "transcript"));
+  assert.equal(hUntrusted.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
 
   // Plugin root with single quote is shell-quoted safely in the untrusted hint
   const hQuotedRoot = createHookHarness(
@@ -2888,12 +2909,46 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     assert.equal(hTrusted.envMap.get("HTTP_PROXY"), "http://127.0.0.1:43118");
     assert.equal(hTrusted.envMap.get("NODE_USE_ENV_PROXY"), "1");
     assert.equal(hTrusted.envMap.get("NODE_EXTRA_CA_CERTS"), expectedExtraCa);
+    assert.equal(hTrusted.statuses.at(-1), "personal-pin: default · all-to-one");
   }
 
-  // 3. Fail closed: non-zero exit or ok:false must NOT set HTTPS_PROXY/HTTP_PROXY/NODE_USE_ENV_PROXY
+  // Active status reflects health.artifactMode + targetEmail, and minimal mocks without/throwing $.ui.status never throw
+  const hHealthMode = createHookHarness(
+    { targetAccount: "personal", targetEmail: "personal@example.com", proxyPort: 43118 },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "one-to-one" }),
+        stderr: "",
+      }),
+    },
+  );
+  await hHealthMode.handlers.get("session.start")(hHealthMode.$, {}, async () => ({}));
+  assert.equal(hHealthMode.statuses.at(-1), "personal-pin: personal@example.com · one-to-one");
+
+  for (const statusOverride of [{ omitUiStatus: true }, { throwOnUiStatus: true }]) {
+    const hSafeStatus = createHookHarness(
+      { targetAccount: "default", proxyPort: 43118 },
+      {
+        ...statusOverride,
+        processRun: async () => ({
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-all" }),
+          stderr: "",
+        }),
+      },
+    );
+    await hSafeStatus.handlers.get("session.start")(hSafeStatus.$, {}, async () => ({}));
+    assert.equal(hSafeStatus.envMap.get("HTTPS_PROXY"), "http://127.0.0.1:43118");
+  }
+
+  // 3. Fail closed: non-zero exit, ok:false, or thrown startup error must NOT set proxy vars and sets inactive status
   for (const processRun of [
     async () => ({ exitCode: 1, stdout: "", stderr: "port squatter" }),
     async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: false }), stderr: "" }),
+    async () => {
+      throw new Error("daemon start crashed");
+    },
   ]) {
     const hFail = createHookHarness({ targetAccount: "default", proxyPort: 43118 }, { processRun });
     await hFail.handlers.get("session.start")(hFail.$, {}, async () => ({}));
@@ -2901,6 +2956,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     assert.equal(hFail.envMap.get("HTTP_PROXY"), undefined);
     assert.equal(hFail.envMap.get("NODE_USE_ENV_PROXY"), undefined);
     assert.equal(hFail.toasts.length, 1);
+    assert.equal(hFail.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
   }
 
   // 4. Invalid userConfig (targetAccount, proxyPort bounds, targetEmail control chars) blocks start & commands
@@ -2916,6 +2972,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     await hBad.handlers.get("session.start")(hBad.$, {}, async () => ({}));
     assert.equal(hBad.runCalls.length, 0);
     assert.equal(hBad.envMap.get("HTTPS_PROXY"), undefined);
+    assert.equal(hBad.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
     const cmdOut = await hBad.handlers.get("command.run")(hBad.$, { args: "status" });
     assert.match(cmdOut.text, /Invalid plugin configuration/);
   }
@@ -2942,7 +2999,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     assert.match(res.text, /^\[personal-pin\]/);
   }
 
-  // Valid mode alias canonicalizes and passes --port
+  // Valid mode alias canonicalizes and passes --port; live $.ui.status badge updates when proxyActive is true
   await hCmd.handlers.get("command.run")(hCmd.$, { args: "mode todas_pra_todas" });
   assert.deepEqual(hCmd.runCalls.at(-1), [
     "node",
@@ -2952,6 +3009,92 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     "--port",
     "44118",
   ]);
+  assert.equal(hCmd.statuses.length, 0);
+
+  let liveModeFail = false;
+  const hLiveModes = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
+    {
+      processRun: async (argv) => {
+        if (liveModeFail) return { exitCode: 1, stdout: "", stderr: "daemon unreachable" };
+        if (argv.includes("ensure")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one" }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "ok", stderr: "" };
+      },
+    },
+  );
+  await hLiveModes.handlers.get("session.start")(hLiveModes.$, {}, async () => ({}));
+  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · all-to-one");
+
+  await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "all-to-all" });
+  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · all-to-all");
+
+  await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "mode strict" });
+  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · one-to-one");
+
+  await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "off" });
+  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · off (rc pinned)");
+
+  const statusCountBeforeNoOp = hLiveModes.statuses.length;
+  await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "mode" });
+  assert.equal(hLiveModes.statuses.length, statusCountBeforeNoOp);
+
+  liveModeFail = true;
+  await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "all-to-one" });
+  assert.equal(hLiveModes.statuses.length, statusCountBeforeNoOp);
+
+  // When pinRemoteControl is false, off mode displays concise "personal-pin: off"
+  const hNoRcOff = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", pinRemoteControl: false },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one" }),
+        stderr: "",
+      }),
+    },
+  );
+  await hNoRcOff.handlers.get("session.start")(hNoRcOff.$, {}, async () => ({}));
+  await hNoRcOff.handlers.get("command.run")(hNoRcOff.$, { args: "off" });
+  assert.equal(hNoRcOff.statuses.at(-1), "personal-pin: off");
+
+  // When proxyActive is false (untrusted CA), mode switching does NOT overwrite "setup needed"
+  let caTrustedAfterSetup = false;
+  const hSetupPreserve = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
+    {
+      processRun: async (argv) => {
+        if (argv.includes("ensure") || argv.includes("restart")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              ok: true,
+              caCertPath: "/state/ca.pem",
+              caTrusted: caTrustedAfterSetup,
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 0, stdout: "[personal-pin] Artifact mode saved: all-to-all", stderr: "" };
+      },
+    },
+  );
+  await hSetupPreserve.handlers.get("session.start")(hSetupPreserve.$, {}, async () => ({}));
+  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+  const statusesAfterUntrusted = hSetupPreserve.statuses.length;
+  await hSetupPreserve.handlers.get("command.run")(hSetupPreserve.$, { args: "all-to-all" });
+  assert.equal(hSetupPreserve.statuses.length, statusesAfterUntrusted);
+  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+
+  // Once CA is trusted, /personal-pin restart activates the proxy and keeps the updated activeMode
+  caTrustedAfterSetup = true;
+  await hSetupPreserve.handlers.get("command.run")(hSetupPreserve.$, { args: "restart" });
+  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: work@example.com · all-to-all");
 
   // /personal-pin restart checks trust via `restart --json` before mutating session proxy env vars
   const hRestartTrusted = createHookHarness(
@@ -2959,7 +3102,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     {
       processRun: async () => ({
         exitCode: 0,
-        stdout: JSON.stringify({ ok: true, caCertPath: "/state/ca.pem", caTrusted: true }),
+        stdout: JSON.stringify({ ok: true, caCertPath: "/state/ca.pem", caTrusted: true, artifactMode: "one-to-one" }),
         stderr: "",
       }),
     },
@@ -2975,6 +3118,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     restartTrustedOut.text,
     "[personal-pin] Daemon restarted and active on http://127.0.0.1:44118 (work (work@example.com)).",
   );
+  assert.equal(hRestartTrusted.statuses.at(-1), "personal-pin: work@example.com · one-to-one");
 
   const hRestartUntrusted = createHookHarness(
     { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
@@ -3003,20 +3147,51 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     restartUntrustedOut.text,
     "[personal-pin] Daemon restarted on http://127.0.0.1:44118, but local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node '/plugin-root/bin/pin-daemon.mjs' setup --shell (or /personal-pin setup), then restart Claude Code.",
   );
+  assert.equal(hRestartUntrusted.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
 
-  const hRestartFail = createHookHarness(
-    { targetAccount: "work", proxyPort: 44118 },
+  for (const failProcessRun of [
+    async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: false }), stderr: "" }),
+    async () => ({ exitCode: 1, stdout: "", stderr: "restart failed" }),
+    async () => {
+      throw new Error("restart crashed");
+    },
+  ]) {
+    const hRestartFail = createHookHarness(
+      { targetAccount: "work", proxyPort: 44118 },
+      { processRun: failProcessRun },
+    );
+    const restartFailOut = await hRestartFail.handlers.get("command.run")(hRestartFail.$, { args: "restart" });
+    assert.equal(hRestartFail.envMap.get("HTTPS_PROXY"), undefined);
+    assert.match(restartFailOut.text, /Local proxy health check failed|Failed to run|restart failed/);
+    assert.equal(hRestartFail.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+  }
+
+  // Failing restart flips proxyActive back to false so subsequent mode changes do not overwrite inactive status
+  let failRestartNow = false;
+  const hRestartDrop = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
     {
-      processRun: async () => ({
-        exitCode: 0,
-        stdout: JSON.stringify({ ok: false }),
-        stderr: "",
-      }),
+      processRun: async (argv) => {
+        if (argv.includes("restart") && failRestartNow) {
+          return { exitCode: 1, stdout: "", stderr: "port squatter" };
+        }
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one" }),
+          stderr: "",
+        };
+      },
     },
   );
-  const restartFailOut = await hRestartFail.handlers.get("command.run")(hRestartFail.$, { args: "restart" });
-  assert.equal(hRestartFail.envMap.get("HTTPS_PROXY"), undefined);
-  assert.match(restartFailOut.text, /Local proxy health check failed/);
+  await hRestartDrop.handlers.get("session.start")(hRestartDrop.$, {}, async () => ({}));
+  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: work@example.com · all-to-one");
+  failRestartNow = true;
+  await hRestartDrop.handlers.get("command.run")(hRestartDrop.$, { args: "restart" });
+  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+  const countAtInactive = hRestartDrop.statuses.length;
+  await hRestartDrop.handlers.get("command.run")(hRestartDrop.$, { args: "all-to-all" });
+  assert.equal(hRestartDrop.statuses.length, countAtInactive);
+  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
 
   // /personal-pin setup invokes `pin-daemon.mjs setup --print` (non-mutating) and rejects extra args
   const hSetupCmd = createHookHarness(
