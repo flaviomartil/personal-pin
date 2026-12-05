@@ -1,0 +1,43 @@
+{
+  "name": "personal-pin",
+  "version": "0.2.0",
+  "private": true,
+  "description": "Claude Code plugin and selective MITM proxy that pins Artifacts and Remote Control (/rc) to a configured account while keeping inference (/v1/messages) on the active session account.",
+  "license": "MIT",
+  "author": "Flavio Martil",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/flaviomartil/personal-pin.git"
+  },
+  "homepage": "https://github.com/flaviomartil/personal-pin#readme",
+  "bugs": {
+    "url": "https://github.com/flaviomartil/personal-pin/issues"
+  },
+  "keywords": [
+    "claude-code",
+    "claude-code-plugin",
+    "artifacts",
+    "remote-control",
+    "proxy",
+    "multi-account"
+  ],
+  "engines": {
+    "node": ">=22.21.0"
+  },
+  "type": "module",
+  "files": [
+    ".claude-plugin/plugin.json",
+    ".claude-plugin/marketplace.json",
+    "bin/pin-daemon.mjs",
+    "hooks/hooks.json",
+    "hooks/register.ts",
+    "LICENSE",
+    "README.md"
+  ],
+  "bin": {
+    "personal-pin": "./bin/pin-daemon.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  }
+}

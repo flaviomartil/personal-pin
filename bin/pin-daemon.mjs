@@ -1,0 +1,4360 @@
+#!/usr/bin/env node
+import { spawn, spawnSync } from "node:child_process";
+import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { lookup as dnsLookup } from "node:dns/promises";
+import {
+  accessSync,
+  appendFileSync,
+  chmodSync,
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  statSync,
+  truncateSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import http from "node:http";
+import https from "node:https";
+import net from "node:net";
+import { homedir } from "node:os";
+import { basename, dirname, join, posix as posixPath, resolve, sep } from "node:path";
+import tls from "node:tls";
+import { fileURLToPath } from "node:url";
+
+const HOME = process.env.HOME || homedir();
+
+/** Resolve state directory using PERSONAL_PIN_STATE_DIR or XDG Base Directory defaults. */
+export function resolveStateDir(env = process.env) {
+  if (typeof env.PERSONAL_PIN_STATE_DIR === "string" && env.PERSONAL_PIN_STATE_DIR.trim()) {
+    return env.PERSONAL_PIN_STATE_DIR.trim();
+  }
+  if (typeof env.XDG_STATE_HOME === "string" && env.XDG_STATE_HOME.trim()) {
+    return join(env.XDG_STATE_HOME.trim(), "personal-pin");
+  }
+  const homeDir = env.HOME || HOME;
+  return join(homeDir, ".local", "state", "personal-pin");
+}
+
+/** Resolve multi-account directory using PERSONAL_PIN_ACCOUNTS_DIR, CLAUDE_ACCOUNTS_DIR, or ~/.claude/accounts. */
+export function resolveAccountsDir(env = process.env) {
+  if (typeof env.PERSONAL_PIN_ACCOUNTS_DIR === "string" && env.PERSONAL_PIN_ACCOUNTS_DIR.trim()) {
+    return env.PERSONAL_PIN_ACCOUNTS_DIR.trim();
+  }
+  if (typeof env.CLAUDE_ACCOUNTS_DIR === "string" && env.CLAUDE_ACCOUNTS_DIR.trim()) {
+    return env.CLAUDE_ACCOUNTS_DIR.trim();
+  }
+  const homeDir = env.HOME || HOME;
+  return join(homeDir, ".claude", "accounts");
+}
+
+const STATE_DIR = resolveStateDir();
+const CERT_DIR = join(STATE_DIR, "certs");
+const PID_FILE = join(STATE_DIR, "daemon.pid");
+const TOKEN_FILE = join(STATE_DIR, "control.token");
+const LOCK_FILE = join(STATE_DIR, "daemon.lock");
+const LOG_FILE = join(STATE_DIR, "daemon.log");
+const CONFIG_FILE = join(STATE_DIR, "config.json");
+
+const UPSTREAM_CA_CERT = process.env.PERSONAL_PIN_UPSTREAM_CA_CERT || "";
+const UPSTREAM_CA_KEY = process.env.PERSONAL_PIN_UPSTREAM_CA_KEY || "";
+
+const OAUTH_CLIENT_ID = "9d1c250a-e61b-44d9-88ed-5944d1962f5e";
+const KEYCHAIN_SERVICE = "Claude Code-credentials";
+const REFRESH_MARGIN_MS = 300_000;
+const MIN_VALID_AFTER_RELOAD_MS = 30_000;
+const CONNECT_TIMEOUT_MS = 10_000;
+const UPSTREAM_IDLE_TIMEOUT_MS = 660_000;
+const MAX_UPSTREAM_SOCKETS = 256;
+const MAX_AUTH_STORES = 64;
+const MAX_RETRY_BODY_BYTES = 2 * 1024 * 1024;
+const MAX_OAUTH_RESP_BYTES = 64 * 1024;
+const MAX_CONTROL_BODY_BYTES = 64 * 1024;
+const MAX_LOG_BYTES = 1024 * 1024;
+const DEFAULT_ACCOUNTS_DIR = resolveAccountsDir();
+const INTERCEPT_HOSTS = new Set(["api.anthropic.com", "mcp-proxy.anthropic.com"]);
+
+export const ACCOUNT_NAME_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/i;
+const HOST_CERT_RE = /^[a-z0-9](?:[a-z0-9.-]*[a-z0-9])?$/i;
+
+export const ARTIFACT_MODES = ["all-to-one", "all-to-all", "one-to-one", "off"];
+
+export const ARTIFACT_MODE_META = {
+  "all-to-one": {
+    label: "all-to-one",
+    summary: "reads fall back across accounts; writes/shares stay on the pinned account",
+  },
+  "all-to-all": {
+    label: "all-to-all",
+    summary: "reads fall back across accounts; writes/shares use each session's own account",
+  },
+  "one-to-one": {
+    label: "one-to-one",
+    summary: "reads and writes stay strictly on the pinned account (no fallback)",
+  },
+  off: {
+    label: "off",
+    summary: "artifact routes pass through to the active session account (/rc still pins if enabled)",
+  },
+};
+
+const ARTIFACT_MODE_ALIASES = new Map([
+  ["all-to-one", "all-to-one"],
+  ["todas-pra-uma", "all-to-one"],
+  ["todas-para-uma", "all-to-one"],
+  ["read-all-write-one", "all-to-one"],
+  ["all-to-all", "all-to-all"],
+  ["todas-pra-todas", "all-to-all"],
+  ["todas-para-todas", "all-to-all"],
+  ["each", "all-to-all"],
+  ["read-all-write-session", "all-to-all"],
+  ["one-to-one", "one-to-one"],
+  ["uma-pra-uma", "one-to-one"],
+  ["uma-para-uma", "one-to-one"],
+  ["strict", "one-to-one"],
+  ["pinned-only", "one-to-one"],
+  ["off", "off"],
+  ["desligado", "off"],
+  ["native", "off"],
+  ["nativo", "off"],
+  ["por-conta", "off"],
+]);
+
+/** Strip ANSI escape sequences and control characters before logging or printing untrusted values. */
+export function sanitizeText(value, maxLen = 500) {
+  const str = String(value ?? "");
+  const strippedAnsi = str
+    .replace(/\x1b\[[0-9;?]*[A-Za-z]/g, "")
+    .replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "");
+  const clean = strippedAnsi.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+  return clean.length > maxLen ? clean.slice(0, maxLen) : clean;
+}
+
+function safeIsoDate(ts) {
+  const n = Number(ts);
+  if (!Number.isFinite(n) || n <= 0 || n > 8.64e15) return null;
+  return new Date(n).toISOString();
+}
+
+/** Validate an account identifier against the safe allowlist (no slashes, traversal, or control bytes). */
+export function isValidAccountName(account) {
+  if (typeof account !== "string") return false;
+  if (!account || account === "." || account === ".." || account.includes("..")) return false;
+  if (account.includes("/") || account.includes("\\") || account.includes("\0")) return false;
+  return ACCOUNT_NAME_RE.test(account);
+}
+
+/** Assert that an account identifier is valid, throwing on traversal or disallowed characters. */
+export function assertValidAccountName(account, label = "account") {
+  if (!isValidAccountName(account)) {
+    throw new Error(`Invalid ${label}: must match ${ACCOUNT_NAME_RE.source} without '..'`);
+  }
+  return account;
+}
+
+function assertNotSymlink(filePath, label = "path") {
+  let st;
+  try {
+    st = lstatSync(filePath);
+  } catch (err) {
+    if (err?.code === "ENOENT") return;
+    throw err;
+  }
+  if (st.isSymbolicLink()) {
+    throw new Error(`Refusing symlink for ${label}: ${sanitizeText(filePath, 160)}`);
+  }
+}
+
+function writeFileAtomic(filePath, content, mode = 0o600) {
+  assertNotSymlink(filePath, "target file");
+  const dir = dirname(filePath);
+  assertNotSymlink(dir, "target directory");
+  mkdirSync(dir, { recursive: true, mode: 0o700 });
+  const tmp = `${filePath}.${process.pid}.${randomBytes(8).toString("hex")}.tmp`;
+  writeFileSync(tmp, content, { mode, flag: "wx" });
+  try {
+    chmodSync(tmp, mode);
+    renameSync(tmp, filePath);
+  } catch (err) {
+    try {
+      unlinkSync(tmp);
+    } catch {}
+    throw err;
+  }
+}
+
+function resolveUpstreamProxyPort(raw, disabledFlag = false) {
+  if (disabledFlag) return 0;
+  if (raw === undefined || raw === null || raw === "") return 0;
+  const trimmed = String(raw).trim();
+  if (!trimmed) return 0;
+  if (!/^\d+$/.test(trimmed)) {
+    throw new Error(`Invalid upstream proxy port "${sanitizeText(trimmed, 64)}". Expected integer 0..65535.`);
+  }
+  const parsed = Number(trimmed);
+  if (!Number.isInteger(parsed) || parsed < 0 || parsed > 65535) {
+    throw new Error(`Invalid upstream proxy port "${sanitizeText(trimmed, 64)}". Expected integer 0..65535.`);
+  }
+  return parsed;
+}
+
+const DEFAULT_UPSTREAM_PROXY_PORT = (() => {
+  try {
+    const disabled = process.env.PERSONAL_PIN_UPSTREAM_PROXY === "0" || process.env.PERSONAL_PIN_LLMTRIM === "0";
+    const raw =
+      process.env.PERSONAL_PIN_UPSTREAM_PROXY_PORT ?? process.env.UPSTREAM_PROXY_PORT ?? process.env.LLMTRIM_PORT;
+    return resolveUpstreamProxyPort(raw, disabled);
+  } catch {
+    return 0;
+  }
+})();
+
+/** Normalize English or legacy artifact mode aliases into canonical mode IDs. */
+export function normalizeArtifactMode(raw) {
+  if (typeof raw !== "string") return null;
+  const normalizedKey = raw.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  if (!normalizedKey) return null;
+  return ARTIFACT_MODE_ALIASES.get(normalizedKey) || null;
+}
+
+/** Derive the effective canonical artifactMode from config fields. */
+export function resolveEffectiveArtifactMode(cfg) {
+  if (cfg?.artifactMode !== undefined && cfg?.artifactMode !== null && cfg?.artifactMode !== "") {
+    const norm = normalizeArtifactMode(String(cfg.artifactMode));
+    if (!norm) {
+      throw new Error(
+        `Invalid artifact mode "${sanitizeText(cfg.artifactMode, 64)}". Valid modes: ${ARTIFACT_MODES.join(", ")}`,
+      );
+    }
+    return norm;
+  }
+  if (cfg?.pinArtifacts === false) return "off";
+  if (cfg?.artifactReadFallback === false) return "one-to-one";
+  return "all-to-one";
+}
+
+/** Load persisted config.json safely, validating account names and rejecting symlinks. */
+export function loadPersistedConfig(configFile = CONFIG_FILE) {
+  if (!configFile) return {};
+  try {
+    const st = lstatSync(configFile);
+    if (st.isSymbolicLink() || !st.isFile()) return {};
+    const parsed = JSON.parse(readFileSync(configFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out = {};
+    if (typeof parsed.artifactMode === "string") {
+      const norm = normalizeArtifactMode(parsed.artifactMode);
+      if (norm) out.artifactMode = norm;
+    }
+    if (typeof parsed.account === "string") {
+      const trimmedAccount = parsed.account.trim();
+      if (isValidAccountName(trimmedAccount)) {
+        out.account = trimmedAccount;
+      }
+    }
+    if (typeof parsed.email === "string") {
+      out.email = sanitizeText(parsed.email.trim(), 254);
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
+/** Atomically save { artifactMode, account, email } to config.json. */
+export function savePersistedConfig(cfg, configFile = CONFIG_FILE) {
+  if (!configFile) return null;
+  const mode = resolveEffectiveArtifactMode(cfg);
+  const account = assertValidAccountName(String(cfg.account || "default").trim(), "account");
+  const email = typeof cfg.email === "string" ? sanitizeText(cfg.email.trim(), 254) : "";
+  const payload = {
+    artifactMode: mode,
+    account,
+    email,
+    updatedAt: new Date().toISOString(),
+  };
+  writeFileAtomic(configFile, JSON.stringify(payload, null, 2) + "\n", 0o600);
+  return payload;
+}
+
+function parseStrictPort(rawValue, flagName = "--port") {
+  const str = String(rawValue ?? "").trim();
+  if (!/^\d+$/.test(str)) {
+    throw new Error(`Invalid ${flagName} "${sanitizeText(str, 64)}". Expected integer 1..65535.`);
+  }
+  const n = Number(str);
+  if (!Number.isInteger(n) || n < 1 || n > 65535) {
+    throw new Error(`Invalid ${flagName} "${sanitizeText(str, 64)}". Expected integer 1..65535.`);
+  }
+  return n;
+}
+
+/** Parse CLI flags and environment defaults for personal-pin. */
+export function parseArgs(argv, env = process.env) {
+  const rawArgv = Array.isArray(argv) ? argv : [];
+  let cmd = "";
+  let flagStartIndex = 2;
+
+  const firstArg = rawArgv[2] !== undefined ? String(rawArgv[2]) : "";
+  if (firstArg === "--help" || firstArg === "-h") {
+    cmd = "help";
+    flagStartIndex = 3;
+  } else if (firstArg && !firstArg.startsWith("-")) {
+    cmd = firstArg;
+    flagStartIndex = 3;
+  }
+
+  let modeArg = "";
+  if ((cmd === "mode" || cmd === "modo") && rawArgv[3] && !String(rawArgv[3]).startsWith("-")) {
+    modeArg = String(rawArgv[3]);
+    flagStartIndex = 4;
+  } else if (cmd && normalizeArtifactMode(cmd)) {
+    modeArg = cmd;
+    cmd = "set-mode";
+  }
+
+  const rawEnvAccount = typeof env.PERSONAL_PIN_ACCOUNT === "string" ? env.PERSONAL_PIN_ACCOUNT.trim() : "";
+  const initialAccount = rawEnvAccount ? assertValidAccountName(rawEnvAccount, "PERSONAL_PIN_ACCOUNT") : "default";
+  const initialPort =
+    env.PERSONAL_PIN_PORT !== undefined && String(env.PERSONAL_PIN_PORT).trim() !== ""
+      ? parseStrictPort(env.PERSONAL_PIN_PORT, "PERSONAL_PIN_PORT")
+      : 43118;
+
+  const disabledUpstream = env.PERSONAL_PIN_UPSTREAM_PROXY === "0" || env.PERSONAL_PIN_LLMTRIM === "0";
+  const rawEnvUpstreamPort =
+    env.PERSONAL_PIN_UPSTREAM_PROXY_PORT ?? env.UPSTREAM_PROXY_PORT ?? env.LLMTRIM_PORT;
+
+  const args = {
+    cmd,
+    modeArg,
+    json: false,
+    account: initialAccount,
+    accountExplicit: Boolean(rawEnvAccount),
+    email: typeof env.PERSONAL_PIN_EMAIL === "string" ? sanitizeText(env.PERSONAL_PIN_EMAIL.trim(), 254) : "",
+    emailExplicit: env.PERSONAL_PIN_EMAIL !== undefined,
+    port: initialPort,
+    pinArtifacts: true,
+    artifactReadFallback: true,
+    artifactMode: "all-to-one",
+    artifactModeExplicit: false,
+    pinRc: env.PERSONAL_PIN_RC !== "0",
+    upstreamDirect: env.PERSONAL_PIN_UPSTREAM_DIRECT !== "0",
+    upstreamProxyPort: resolveUpstreamProxyPort(rawEnvUpstreamPort, disabledUpstream),
+  };
+
+  let explicitPinArtifacts = env.PERSONAL_PIN_ARTIFACTS !== undefined ? env.PERSONAL_PIN_ARTIFACTS !== "0" : null;
+  let explicitFallback =
+    env.PERSONAL_PIN_ARTIFACT_READ_FALLBACK !== undefined ? env.PERSONAL_PIN_ARTIFACT_READ_FALLBACK !== "0" : null;
+  let explicitModeRaw = env.PERSONAL_PIN_ARTIFACT_MODE !== undefined ? String(env.PERSONAL_PIN_ARTIFACT_MODE) : null;
+
+  const requireFlagValue = (flag, idx) => {
+    if (idx + 1 >= rawArgv.length) {
+      throw new Error(`Missing value for ${flag}`);
+    }
+    return String(rawArgv[idx + 1]);
+  };
+
+  for (let i = flagStartIndex; i < rawArgv.length; i += 1) {
+    const a = String(rawArgv[i]);
+    if (a === "--help" || a === "-h") {
+      args.cmd = "help";
+    } else if (a === "--json") {
+      args.json = true;
+    } else if (a === "--account") {
+      args.account = assertValidAccountName(requireFlagValue(a, i).trim(), "--account");
+      i += 1;
+      args.accountExplicit = true;
+    } else if (a === "--email") {
+      args.email = sanitizeText(requireFlagValue(a, i).trim(), 254);
+      i += 1;
+      args.emailExplicit = true;
+    } else if (a === "--port") {
+      args.port = parseStrictPort(requireFlagValue(a, i), "--port");
+      i += 1;
+    } else if (a === "--pin-artifacts") {
+      explicitPinArtifacts = requireFlagValue(a, i) !== "0";
+      i += 1;
+    } else if (a === "--artifact-read-fallback") {
+      explicitFallback = requireFlagValue(a, i) !== "0";
+      i += 1;
+    } else if (a === "--artifact-mode") {
+      explicitModeRaw = requireFlagValue(a, i);
+      i += 1;
+    } else if (a === "--pin-rc") {
+      args.pinRc = requireFlagValue(a, i) !== "0";
+      i += 1;
+    } else if (a === "--upstream-direct") {
+      args.upstreamDirect = requireFlagValue(a, i) !== "0";
+      i += 1;
+    } else if (a === "--upstream-proxy-port" || a === "--llmtrim-port") {
+      args.upstreamProxyPort = resolveUpstreamProxyPort(requireFlagValue(a, i), false);
+      i += 1;
+    } else if (a.startsWith("-")) {
+      throw new Error(`Unknown flag: ${sanitizeText(a, 64)}`);
+    } else {
+      throw new Error(`Unexpected positional argument: ${sanitizeText(a, 64)}`);
+    }
+  }
+
+  if (explicitModeRaw !== null) {
+    const normalized = normalizeArtifactMode(explicitModeRaw);
+    if (!normalized) {
+      throw new Error(
+        `Invalid artifact mode "${sanitizeText(explicitModeRaw, 64)}". Valid modes: ${ARTIFACT_MODES.join(", ")}`,
+      );
+    }
+    args.artifactMode = normalized;
+    args.artifactModeExplicit = true;
+  } else if (explicitPinArtifacts === false) {
+    args.artifactMode = "off";
+    args.artifactModeExplicit = true;
+  } else if (explicitFallback === false) {
+    args.artifactMode = "one-to-one";
+    args.artifactModeExplicit = true;
+  }
+
+  args.pinArtifacts = args.artifactMode !== "off";
+  args.artifactReadFallback = args.artifactMode === "all-to-one" || args.artifactMode === "all-to-all";
+  return args;
+}
+
+function resolveAccountSubpath(account, filename, accountsBaseDir = DEFAULT_ACCOUNTS_DIR) {
+  assertValidAccountName(account, "account");
+  if (account === "default") {
+    return join(HOME, ".claude", filename);
+  }
+  const base = resolve(accountsBaseDir || DEFAULT_ACCOUNTS_DIR);
+  const targetDir = resolve(base, account);
+  if (!targetDir.startsWith(`${base}${sep}`)) {
+    throw new Error(`Account path escaped base directory: ${sanitizeText(account, 64)}`);
+  }
+  return join(targetDir, filename);
+}
+
+/** Return the credential file path for a Claude account. */
+export function credsPathForAccount(account, accountsBaseDir = DEFAULT_ACCOUNTS_DIR) {
+  return resolveAccountSubpath(account, ".credentials.json", accountsBaseDir);
+}
+
+/** Return the sibling .claude.json path for a Claude account. */
+export function claudeJsonPathForAccount(account, accountsBaseDir = DEFAULT_ACCOUNTS_DIR) {
+  assertValidAccountName(account, "account");
+  if (account === "default") {
+    return join(HOME, ".claude.json");
+  }
+  return resolveAccountSubpath(account, ".claude.json", accountsBaseDir);
+}
+
+function isReadableFile(filePath) {
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return false;
+    accessSync(filePath, fsConstants.R_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read default Claude OAuth credentials from macOS Keychain when .credentials.json is absent. */
+export function readMacOsKeychainCreds(serviceName = KEYCHAIN_SERVICE, spawnFn = spawnSync) {
+  try {
+    const res = spawnFn("security", ["find-generic-password", "-s", serviceName, "-w"], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    if (res.error || res.status !== 0 || !res.stdout) return null;
+    const rawStr = res.stdout.trim();
+    if (!rawStr) return null;
+    const parsed = JSON.parse(rawStr);
+    if (!parsed || typeof parsed !== "object") return null;
+    return { rawStr, parsed };
+  } catch {
+    return null;
+  }
+}
+
+/** Update macOS Keychain OAuth credentials after a token refresh. */
+export function writeMacOsKeychainCreds(payloadObj, serviceName = KEYCHAIN_SERVICE, spawnFn = spawnSync) {
+  try {
+    let accountAttr = process.env.USER || "claude";
+    const meta = spawnFn("security", ["find-generic-password", "-s", serviceName], {
+      encoding: "utf8",
+      timeout: 3000,
+    });
+    if (meta.status === 0 && meta.stdout) {
+      const match = meta.stdout.match(/"acct"<blob>="([^"]+)"/);
+      if (match?.[1]) accountAttr = match[1];
+    }
+    const serialized = JSON.stringify(payloadObj);
+    const upd = spawnFn(
+      "security",
+      ["add-generic-password", "-U", "-a", accountAttr, "-s", serviceName, "-w", serialized],
+      { encoding: "utf8", timeout: 3000 },
+    );
+    return !upd.error && upd.status === 0;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Discover logged-in Claude accounts ("default" plus real directories under accountsBaseDir).
+ * Symlinks and invalid account names are intentionally skipped via lstatSync + ACCOUNT_NAME_RE.
+ */
+export function discoverClaudeAccounts(
+  accountsBaseDir = DEFAULT_ACCOUNTS_DIR,
+  excludeAccount = "",
+  defaultCredsPath = credsPathForAccount("default"),
+  opts = {},
+) {
+  const accounts = [];
+  const platform = opts.platform || process.platform;
+  const readKeychainFn = opts.readKeychainFn || readMacOsKeychainCreds;
+  if (excludeAccount !== "default") {
+    if (isReadableFile(defaultCredsPath)) {
+      accounts.push("default");
+    } else if (platform === "darwin" && readKeychainFn()) {
+      accounts.push("default");
+    }
+  }
+  const baseDir = accountsBaseDir || DEFAULT_ACCOUNTS_DIR;
+  try {
+    const baseSt = lstatSync(baseDir);
+    if (baseSt.isSymbolicLink() || !baseSt.isDirectory()) return accounts;
+    const entries = readdirSync(baseDir).sort();
+    for (const name of entries) {
+      if (!name || name === excludeAccount || name === "default") continue;
+      if (!isValidAccountName(name)) continue;
+      const entryPath = join(baseDir, name);
+      let st;
+      try {
+        st = lstatSync(entryPath);
+      } catch {
+        continue;
+      }
+      if (st.isSymbolicLink() || !st.isDirectory()) continue;
+      if (isReadableFile(join(entryPath, ".credentials.json"))) {
+        accounts.push(name);
+      }
+    }
+  } catch {}
+  return accounts;
+}
+
+/** Append a single sanitized non-secret line to the bounded daemon log with size rotation. */
+export function appendLog(msg, logFile = LOG_FILE) {
+  try {
+    assertNotSymlink(dirname(logFile), "log directory");
+    assertNotSymlink(logFile, "log file");
+    mkdirSync(dirname(logFile), { recursive: true, mode: 0o700 });
+    try {
+      const st = statSync(logFile);
+      if (st.size >= MAX_LOG_BYTES) {
+        try {
+          renameSync(logFile, `${logFile}.1`);
+        } catch {
+          try {
+            truncateSync(logFile, 0);
+          } catch {}
+        }
+      }
+    } catch {}
+    const safeMsg = sanitizeText(msg, 1000);
+    appendFileSync(logFile, `[${new Date().toISOString()}] ${safeMsg}\n`, { mode: 0o600 });
+  } catch {}
+}
+
+/** Check whether NODE_EXTRA_CA_CERTS or SSL_CERT_FILE trusts the given CA PEM file. */
+export function isCaTrustedInEnv(caCertPath, env = process.env) {
+  if (!caCertPath || !existsSync(caCertPath)) return false;
+  let targetPem = "";
+  try {
+    assertNotSymlink(caCertPath, "CA certificate");
+    targetPem = readFileSync(caCertPath, "utf8").trim();
+  } catch {
+    return false;
+  }
+  if (!targetPem) return false;
+  for (const envVar of ["NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE"]) {
+    const candidate = env[envVar];
+    if (!candidate) continue;
+    try {
+      if (realpathSync(candidate) === realpathSync(caCertPath)) return true;
+      const contents = readFileSync(candidate, "utf8");
+      if (contents.includes(targetPem)) return true;
+    } catch {}
+  }
+  return false;
+}
+
+function runOpenssl(args, errPrefix) {
+  const res = spawnSync("openssl", args, { encoding: "utf8" });
+  if (res.error) {
+    throw new Error(`${errPrefix}: failed to run openssl (${res.error.message})`);
+  }
+  if (res.status !== 0) {
+    throw new Error(`${errPrefix}: ${sanitizeText(res.stderr || `exit ${res.status}`, 300)}`);
+  }
+}
+
+/**
+ * Resolve the CA cert/key pair: reuse an explicit custom CA when configured,
+ * or generate a standalone local EC CA inside certDir with 0700/0600 permissions.
+ */
+export function ensureLocalCa(
+  certDir = CERT_DIR,
+  preferredCertPath = UPSTREAM_CA_CERT,
+  preferredKeyPath = UPSTREAM_CA_KEY,
+) {
+  if (preferredCertPath && preferredKeyPath && existsSync(preferredCertPath) && existsSync(preferredKeyPath)) {
+    assertNotSymlink(preferredCertPath, "custom CA cert");
+    assertNotSymlink(preferredKeyPath, "custom CA key");
+    return { caCertPath: preferredCertPath, caKeyPath: preferredKeyPath, source: "custom" };
+  }
+  assertNotSymlink(certDir, "certDir");
+  mkdirSync(certDir, { recursive: true, mode: 0o700 });
+  chmodSync(certDir, 0o700);
+
+  const standaloneCert = join(certDir, "ca.pem");
+  const standaloneKey = join(certDir, "ca.key");
+  if (existsSync(standaloneCert) || existsSync(standaloneKey)) {
+    assertNotSymlink(standaloneCert, "CA cert");
+    assertNotSymlink(standaloneKey, "CA key");
+    if (existsSync(standaloneCert) && existsSync(standaloneKey)) {
+      chmodSync(standaloneKey, 0o600);
+      chmodSync(standaloneCert, 0o644);
+      return { caCertPath: standaloneCert, caKeyPath: standaloneKey, source: "standalone" };
+    }
+  }
+
+  const suffix = `${process.pid}.${randomBytes(8).toString("hex")}`;
+  const tmpKey = join(certDir, `ca.key.${suffix}.tmp`);
+  const tmpCert = join(certDir, `ca.pem.${suffix}.tmp`);
+  try {
+    runOpenssl(
+      [
+        "req",
+        "-x509",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        tmpKey,
+        "-out",
+        tmpCert,
+        "-days",
+        "3650",
+        "-subj",
+        "/CN=personal-pin-local-ca",
+      ],
+      "openssl ca req failed",
+    );
+    chmodSync(tmpKey, 0o600);
+    chmodSync(tmpCert, 0o644);
+    renameSync(tmpKey, standaloneKey);
+    renameSync(tmpCert, standaloneCert);
+    chmodSync(standaloneKey, 0o600);
+  } finally {
+    for (const f of [tmpKey, tmpCert]) {
+      try {
+        if (existsSync(f)) unlinkSync(f);
+      } catch {}
+    }
+  }
+  return { caCertPath: standaloneCert, caKeyPath: standaloneKey, source: "standalone" };
+}
+
+/** Generate or load the leaf TLS cert/key for a strictly validated intercepted upstream host. */
+export function ensureLeafCertForHost(
+  host,
+  certDir = CERT_DIR,
+  caCertPath = UPSTREAM_CA_CERT,
+  caKeyPath = UPSTREAM_CA_KEY,
+) {
+  if (typeof host !== "string" || !HOST_CERT_RE.test(host) || host.includes("..") || host.length > 253) {
+    throw new Error(`Invalid TLS leaf certificate host: "${sanitizeText(host, 80)}"`);
+  }
+  assertNotSymlink(certDir, "certDir");
+  mkdirSync(certDir, { recursive: true, mode: 0o700 });
+  chmodSync(certDir, 0o700);
+
+  assertNotSymlink(caCertPath, "CA cert");
+  assertNotSymlink(caKeyPath, "CA key");
+
+  const safe = host.toLowerCase();
+  const leafKey = join(certDir, `${safe}.key`);
+  const leafCert = join(certDir, `${safe}.pem`);
+  const caHashPath = join(certDir, `${safe}.ca.sha256`);
+
+  assertNotSymlink(leafKey, "leaf key");
+  assertNotSymlink(leafCert, "leaf cert");
+  assertNotSymlink(caHashPath, "CA hash file");
+
+  const caHash = existsSync(caCertPath) ? createHash("sha256").update(readFileSync(caCertPath)).digest("hex") : "";
+  if (existsSync(leafKey) && existsSync(leafCert)) {
+    if (!existsSync(caHashPath) || readFileSync(caHashPath, "utf8").trim() === caHash) {
+      chmodSync(leafKey, 0o600);
+      return { key: readFileSync(leafKey), cert: readFileSync(leafCert) };
+    }
+  }
+
+  const suffix = `${process.pid}.${randomBytes(8).toString("hex")}`;
+  const tmpKey = join(certDir, `${safe}.${suffix}.key.tmp`);
+  const tmpCert = join(certDir, `${safe}.${suffix}.pem.tmp`);
+  const csrPath = join(certDir, `${safe}.${suffix}.csr`);
+  const extPath = join(certDir, `${safe}.${suffix}.ext`);
+  const srlPath = join(certDir, `${safe}.${suffix}.srl`);
+
+  try {
+    writeFileSync(
+      extPath,
+      [
+        "authorityKeyIdentifier=keyid,issuer",
+        "basicConstraints=CA:FALSE",
+        "keyUsage = digitalSignature, keyEncipherment",
+        "extendedKeyUsage = serverAuth",
+        `subjectAltName = DNS:${safe}`,
+      ].join("\n") + "\n",
+      { mode: 0o600, flag: "wx" },
+    );
+    runOpenssl(
+      [
+        "req",
+        "-new",
+        "-newkey",
+        "ec",
+        "-pkeyopt",
+        "ec_paramgen_curve:prime256v1",
+        "-nodes",
+        "-keyout",
+        tmpKey,
+        "-out",
+        csrPath,
+        "-subj",
+        `/CN=${safe}`,
+      ],
+      "openssl req failed",
+    );
+    runOpenssl(
+      [
+        "x509",
+        "-req",
+        "-in",
+        csrPath,
+        "-CA",
+        caCertPath,
+        "-CAkey",
+        caKeyPath,
+        "-CAserial",
+        srlPath,
+        "-CAcreateserial",
+        "-out",
+        tmpCert,
+        "-days",
+        "3650",
+        "-sha256",
+        "-extfile",
+        extPath,
+      ],
+      "openssl x509 failed",
+    );
+    chmodSync(tmpKey, 0o600);
+    chmodSync(tmpCert, 0o644);
+    renameSync(tmpKey, leafKey);
+    renameSync(tmpCert, leafCert);
+    chmodSync(leafKey, 0o600);
+    if (caHash) {
+      writeFileAtomic(caHashPath, `${caHash}\n`, 0o600);
+    }
+  } finally {
+    for (const f of [tmpKey, tmpCert, csrPath, extPath, srlPath]) {
+      try {
+        if (existsSync(f)) unlinkSync(f);
+      } catch {}
+    }
+  }
+  return { key: readFileSync(leafKey), cert: readFileSync(leafCert) };
+}
+
+function refreshOAuthDirect(refreshToken) {
+  return new Promise((resolve, reject) => {
+    const payload = JSON.stringify({
+      grant_type: "refresh_token",
+      refresh_token: refreshToken,
+      client_id: OAUTH_CLIENT_ID,
+    });
+    const req = https.request(
+      {
+        hostname: "platform.claude.com",
+        port: 443,
+        path: "/v1/oauth/token",
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/json",
+          "User-Agent": "claude-cli/2.1.337 (external, cli)",
+          "Content-Length": Buffer.byteLength(payload),
+        },
+        timeout: 15_000,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        let settled = false;
+        const fail = (err) => {
+          if (settled) return;
+          settled = true;
+          res.destroy();
+          reject(err);
+        };
+        res.on("data", (c) => {
+          total += c.length;
+          if (total > MAX_OAUTH_RESP_BYTES) {
+            fail(new Error("OAuth refresh response exceeded size limit"));
+            return;
+          }
+          chunks.push(c);
+        });
+        res.on("error", fail);
+        res.on("end", () => {
+          if (settled) return;
+          settled = true;
+          try {
+            if (res.statusCode < 200 || res.statusCode >= 300) {
+              reject(new Error(`OAuth refresh HTTP ${res.statusCode}`));
+              return;
+            }
+            const text = Buffer.concat(chunks).toString("utf8");
+            resolve(JSON.parse(text));
+          } catch (err) {
+            reject(err);
+          }
+        });
+      },
+    );
+    req.on("error", reject);
+    req.on("timeout", () => req.destroy(new Error("OAuth refresh timeout")));
+    req.end(payload);
+  });
+}
+
+function statKeyFromStat(st) {
+  return `${st.ino}:${st.mtimeMs}:${st.ctimeMs}:${st.size}`;
+}
+
+function safeStatKey(filePath) {
+  try {
+    const lst = lstatSync(filePath);
+    if (lst.isSymbolicLink() || !lst.isFile()) return "missing";
+    return statKeyFromStat(lst);
+  } catch {
+    return "missing";
+  }
+}
+
+/**
+ * Create a disk-aware, single-flight OAuth + org UUID store with 401 recovery
+ * and optional macOS Keychain fallback for the default account.
+ */
+export function createAuthStore(opts = {}) {
+  const refreshOAuthFn = opts.refreshOAuthFn || refreshOAuthDirect;
+  const getStats = () => (typeof opts.stats === "function" ? opts.stats() : opts.stats || null);
+  const logFn = opts.logFn || ((msg) => appendLog(msg));
+  const refreshMarginMs = opts.refreshMarginMs ?? REFRESH_MARGIN_MS;
+  const minValidAfterReloadMs = opts.minValidAfterReloadMs ?? MIN_VALID_AFTER_RELOAD_MS;
+  const nowFn = opts.nowFn || Date.now;
+  const platform = opts.platform || process.platform;
+  const readKeychainFn = opts.readKeychainFn || readMacOsKeychainCreds;
+  const writeKeychainFn = opts.writeKeychainFn || writeMacOsKeychainCreds;
+
+  const cache = {
+    account: "",
+    statKey: "",
+    mtimeMs: 0,
+    size: 0,
+    accessToken: "",
+    organizationUuid: "",
+    expiresAt: 0,
+    refreshAttempt: null,
+  };
+
+  function resolveCredsPath(account) {
+    if (typeof opts.credsPath === "function") return opts.credsPath(account);
+    if (typeof opts.credsPath === "string" && opts.credsPath) return opts.credsPath;
+    return credsPathForAccount(account);
+  }
+
+  function resolveClaudeJsonPath(account, credsPath) {
+    if (typeof opts.claudeJsonPath === "function") return opts.claudeJsonPath(account);
+    if (typeof opts.claudeJsonPath === "string" && opts.claudeJsonPath) return opts.claudeJsonPath;
+    const sibling = join(dirname(credsPath), ".claude.json");
+    if (existsSync(sibling)) return sibling;
+    return claudeJsonPathForAccount(account);
+  }
+
+  function clearCache() {
+    cache.account = "";
+    cache.statKey = "";
+    cache.mtimeMs = 0;
+    cache.size = 0;
+    cache.accessToken = "";
+    cache.organizationUuid = "";
+    cache.expiresAt = 0;
+  }
+
+  function adoptDisk(account, disk) {
+    cache.account = account;
+    cache.statKey = disk.statKey;
+    cache.mtimeMs = disk.mtimeMs;
+    cache.size = disk.size;
+    cache.accessToken = disk.accessToken;
+    cache.organizationUuid = disk.organizationUuid || "";
+    cache.expiresAt = disk.expiresAt;
+  }
+
+  function toPublicAuth(diskOrCache) {
+    return {
+      accessToken: diskOrCache.accessToken,
+      organizationUuid: diskOrCache.organizationUuid || "",
+      expiresAt: diskOrCache.expiresAt,
+    };
+  }
+
+  function readOrgFromClaudeJson(account, credsPath) {
+    const cjPath = resolveClaudeJsonPath(account, credsPath);
+    try {
+      const lst = lstatSync(cjPath);
+      if (lst.isSymbolicLink() || !lst.isFile()) return "";
+      const cj = JSON.parse(readFileSync(cjPath, "utf8"));
+      return typeof cj?.oauthAccount?.organizationUuid === "string" ? cj.oauthAccount.organizationUuid : "";
+    } catch {
+      return "";
+    }
+  }
+
+  function parseOAuthRecord(account, cPath, raw, st, fromKeychain = false, keychainRawStr = "") {
+    const wrapped = Boolean(raw && typeof raw === "object" && "claudeAiOauth" in raw);
+    const oauth = wrapped ? raw.claudeAiOauth : raw;
+    if (!oauth || typeof oauth !== "object") return null;
+
+    let organizationUuid = "";
+    if (typeof oauth.organizationUuid === "string" && oauth.organizationUuid) {
+      organizationUuid = oauth.organizationUuid;
+    } else if (typeof raw.organizationUuid === "string" && raw.organizationUuid) {
+      organizationUuid = raw.organizationUuid;
+    } else {
+      organizationUuid = readOrgFromClaudeJson(account, cPath);
+    }
+
+    const cjPath = resolveClaudeJsonPath(account, cPath);
+    const cjStat = safeStatKey(cjPath);
+    const baseStatKey = fromKeychain
+      ? `keychain:${createHash("sha256").update(keychainRawStr).digest("hex")}`
+      : statKeyFromStat(st);
+
+    return {
+      credsPath: cPath,
+      statKey: `${baseStatKey}|${cjStat}`,
+      mtimeMs: st ? st.mtimeMs : 0,
+      size: st ? st.size : keychainRawStr.length,
+      accessToken: typeof oauth.accessToken === "string" ? oauth.accessToken : "",
+      refreshToken: typeof oauth.refreshToken === "string" ? oauth.refreshToken : "",
+      expiresAt: Number(oauth.expiresAt || 0),
+      organizationUuid,
+      wrapped,
+      raw,
+      fromKeychain,
+    };
+  }
+
+  function readDiskAuth(account) {
+    const cPath = resolveCredsPath(account);
+    try {
+      const st = lstatSync(cPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        return null;
+      }
+      const raw = JSON.parse(readFileSync(cPath, "utf8"));
+      return parseOAuthRecord(account, cPath, raw, st, false);
+    } catch (err) {
+      if (err?.code === "ENOENT" && account === "default" && platform === "darwin") {
+        const kc = readKeychainFn();
+        if (kc) {
+          return parseOAuthRecord(account, cPath, kc.parsed, null, true, kc.rawStr);
+        }
+      }
+      return null;
+    }
+  }
+
+  async function runSingleFlightRefresh(account, diskBefore) {
+    if (cache.refreshAttempt && cache.refreshAttempt.token === diskBefore.accessToken) {
+      return await cache.refreshAttempt.promise;
+    }
+    if (cache.refreshAttempt) {
+      await cache.refreshAttempt.promise;
+      const diskAfterOther = readDiskAuth(account);
+      if (
+        diskAfterOther &&
+        diskAfterOther.accessToken &&
+        diskAfterOther.accessToken !== diskBefore.accessToken &&
+        nowFn() < diskAfterOther.expiresAt - minValidAfterReloadMs
+      ) {
+        adoptDisk(account, diskAfterOther);
+        return { ok: true, auth: toPublicAuth(diskAfterOther) };
+      }
+    }
+
+    const cPath = diskBefore.credsPath;
+    const attemptPromise = (async () => {
+      try {
+        const refreshed = await refreshOAuthFn(diskBefore.refreshToken);
+        if (!refreshed || typeof refreshed.access_token !== "string" || !refreshed.access_token) {
+          throw new Error("OAuth refresh response missing access_token");
+        }
+        let expiresInSec = 28800;
+        if (refreshed.expires_in !== undefined && refreshed.expires_in !== null && refreshed.expires_in !== "") {
+          const parsedExp = Number(refreshed.expires_in);
+          if (!Number.isFinite(parsedExp) || parsedExp <= 0 || parsedExp > 365 * 86400) {
+            throw new Error("OAuth refresh response invalid expires_in");
+          }
+          expiresInSec = parsedExp;
+        }
+        const nextExp = nowFn() + expiresInSec * 1000;
+
+        // Adopt concurrent rotation written on disk if it already extends at least as far.
+        const diskNow = readDiskAuth(account);
+        if (
+          diskNow &&
+          diskNow.statKey !== diskBefore.statKey &&
+          diskNow.accessToken &&
+          diskNow.expiresAt >= nextExp
+        ) {
+          adoptDisk(account, diskNow);
+          const s = getStats();
+          if (s) s.lastRefresh = { at: new Date().toISOString(), ok: true, error: null };
+          logFn(`oauth_refresh adopted_newer_disk account=${account}`);
+          return { ok: true, auth: toPublicAuth(diskNow) };
+        }
+
+        const oauth = diskBefore.wrapped ? { ...diskBefore.raw.claudeAiOauth } : { ...diskBefore.raw };
+        oauth.accessToken = refreshed.access_token;
+        if (refreshed.refresh_token) oauth.refreshToken = refreshed.refresh_token;
+        oauth.expiresAt = nextExp;
+        const nextRaw = diskBefore.wrapped ? { ...diskBefore.raw, claudeAiOauth: oauth } : oauth;
+
+        if (diskBefore.fromKeychain) {
+          writeKeychainFn(nextRaw);
+        } else {
+          writeFileAtomic(cPath, JSON.stringify(nextRaw), 0o600);
+        }
+
+        const written = readDiskAuth(account);
+        if (written) {
+          adoptDisk(account, written);
+        } else {
+          cache.account = account;
+          cache.accessToken = oauth.accessToken;
+          cache.organizationUuid = diskBefore.organizationUuid || "";
+          cache.expiresAt = nextExp;
+        }
+        const s = getStats();
+        if (s) s.lastRefresh = { at: new Date().toISOString(), ok: true, error: null };
+        logFn(`oauth_refresh ok account=${account} expiresInSec=${expiresInSec}`);
+        return {
+          ok: true,
+          auth: {
+            accessToken: oauth.accessToken,
+            organizationUuid: cache.organizationUuid || diskBefore.organizationUuid || "",
+            expiresAt: nextExp,
+          },
+        };
+      } catch (err) {
+        const errMsg = sanitizeText(String(err?.message || err), 200);
+        const s = getStats();
+        if (s) s.lastRefresh = { at: new Date().toISOString(), ok: false, error: errMsg };
+        logFn(`oauth_refresh failed account=${account} err=${errMsg}`);
+
+        const freshDisk = readDiskAuth(account);
+        const now = nowFn();
+        if (
+          freshDisk &&
+          freshDisk.accessToken &&
+          freshDisk.accessToken !== diskBefore.accessToken &&
+          now < freshDisk.expiresAt - minValidAfterReloadMs
+        ) {
+          adoptDisk(account, freshDisk);
+          logFn(`oauth_refresh adopted_concurrent_disk account=${account}`);
+          return { ok: true, auth: toPublicAuth(freshDisk) };
+        }
+        clearCache();
+        return { ok: false, freshDisk };
+      }
+    })();
+
+    const attempt = {
+      token: diskBefore.accessToken,
+      promise: attemptPromise.finally(() => {
+        if (cache.refreshAttempt === attempt) cache.refreshAttempt = null;
+      }),
+    };
+    cache.refreshAttempt = attempt;
+    return await attempt.promise;
+  }
+
+  async function getPinnedAuth(account) {
+    const cPath = resolveCredsPath(account);
+    const cjPath = resolveClaudeJsonPath(account, cPath);
+    let statKey = "";
+    try {
+      const st = lstatSync(cPath);
+      if (st.isSymbolicLink() || !st.isFile()) {
+        clearCache();
+        return null;
+      }
+      statKey = `${statKeyFromStat(st)}|${safeStatKey(cjPath)}`;
+    } catch (err) {
+      if (err?.code === "ENOENT" && account === "default" && platform === "darwin") {
+        // Keychain fallback handled via readDiskAuth below.
+        statKey = "";
+      } else {
+        clearCache();
+        return null;
+      }
+    }
+
+    const now = nowFn();
+    if (
+      statKey &&
+      cache.account === account &&
+      cache.statKey === statKey &&
+      cache.accessToken &&
+      now < cache.expiresAt - refreshMarginMs
+    ) {
+      return toPublicAuth(cache);
+    }
+
+    const disk = readDiskAuth(account);
+    if (!disk) {
+      clearCache();
+      return null;
+    }
+    if (disk.accessToken && now < disk.expiresAt - refreshMarginMs) {
+      adoptDisk(account, disk);
+      return toPublicAuth(disk);
+    }
+    if (disk.refreshToken) {
+      const res = await runSingleFlightRefresh(account, disk);
+      if (res.ok) return res.auth;
+      const freshDisk = res.freshDisk;
+      if (freshDisk && freshDisk.accessToken && nowFn() < freshDisk.expiresAt) {
+        adoptDisk(account, freshDisk);
+        return toPublicAuth(freshDisk);
+      }
+      return null;
+    }
+    if (disk.accessToken && now < disk.expiresAt) {
+      adoptDisk(account, disk);
+      return toPublicAuth(disk);
+    }
+    clearCache();
+    return null;
+  }
+
+  async function recoverFrom401(account, rejectedToken) {
+    const disk = readDiskAuth(account);
+    if (!disk) {
+      clearCache();
+      return null;
+    }
+    const now = nowFn();
+    if (
+      disk.accessToken &&
+      disk.accessToken !== rejectedToken &&
+      now < disk.expiresAt - minValidAfterReloadMs
+    ) {
+      adoptDisk(account, disk);
+      const s = getStats();
+      if (s?.auth401) s.auth401.diskReloads += 1;
+      logFn(`auth_401 recovered_from_disk account=${account}`);
+      return toPublicAuth(disk);
+    }
+    if (!disk.refreshToken) {
+      clearCache();
+      return null;
+    }
+    const res = await runSingleFlightRefresh(account, disk);
+    if (res.ok && res.auth?.accessToken && res.auth.accessToken !== rejectedToken) {
+      const s = getStats();
+      if (s?.auth401) s.auth401.refreshes += 1;
+      logFn(`auth_401 recovered_via_refresh account=${account}`);
+      return res.auth;
+    }
+    return null;
+  }
+
+  function getCachedSnapshot() {
+    return {
+      accessToken: cache.accessToken,
+      organizationUuid: cache.organizationUuid,
+      expiresAt: cache.expiresAt,
+      mtimeMs: cache.mtimeMs,
+    };
+  }
+
+  return {
+    getPinnedAuth,
+    recoverFrom401,
+    readDiskAuth,
+    getCachedSnapshot,
+    clearCache,
+  };
+}
+
+/** Detect whether an Authorization header carries a 3-segment JWT (e.g., CCR worker_jwt). */
+export function isJwtBearer(authHeader) {
+  return /^Bearer\s+[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/i.test(String(authHeader || "").trim());
+}
+
+/** Decode percent-encodings and canonicalize an HTTP request path, returning null on invalid/traversal paths. */
+export function canonicalizeRequestPath(rawPath) {
+  if (rawPath !== undefined && typeof rawPath !== "string") return null;
+  const noQuery = String(rawPath || "/").split(/[?#]/)[0];
+  if (!noQuery) return "/";
+  let decoded;
+  try {
+    decoded = decodeURIComponent(noQuery);
+  } catch {
+    return null;
+  }
+  if (decoded.includes("\0") || decoded.includes("\\")) return null;
+  const withLeadingSlash = decoded.startsWith("/") ? decoded : `/${decoded}`;
+  let depth = 0;
+  for (const seg of withLeadingSlash.split("/")) {
+    if (!seg || seg === ".") continue;
+    if (seg === "..") {
+      depth -= 1;
+      if (depth < 0) return null;
+    } else {
+      depth += 1;
+    }
+  }
+  let norm = posixPath.normalize(withLeadingSlash);
+  if (norm.length > 1 && norm.endsWith("/") && !withLeadingSlash.endsWith("/")) {
+    norm = norm.slice(0, -1);
+  }
+  return norm;
+}
+
+function hasPathTraversalSegments(rawPath) {
+  const noQuery = String(rawPath || "/").split(/[?#]/)[0];
+  let decoded;
+  try {
+    decoded = decodeURIComponent(noQuery);
+  } catch {
+    return true;
+  }
+  return decoded.split("/").includes("..");
+}
+
+/** Match CCR v2 session worker transport routes that authenticate with worker_jwt. */
+export function isRcWorkerPath(rawPath) {
+  const clean = canonicalizeRequestPath(rawPath);
+  if (!clean) return false;
+  return /^\/v1\/code\/sessions\/[^/]+\/worker(?:\/|$)/.test(clean);
+}
+
+/** Classify an Anthropic request into inference, artifacts, artifacts_read, rc, rc_worker, or pass. */
+export function classifyRoute(host, method, rawPath, cfg) {
+  const path = canonicalizeRequestPath(rawPath);
+  if (!path) return "pass";
+  const upperMethod = String(method || "GET").toUpperCase();
+  const isReadMethod = upperMethod === "GET" || upperMethod === "HEAD";
+  const mode = resolveEffectiveArtifactMode(cfg);
+  const artifactsEnabled = mode !== "off";
+  const readFallbackOn = mode === "all-to-one" || mode === "all-to-all";
+
+  if (host === "mcp-proxy.anthropic.com") {
+    if (!artifactsEnabled) return "pass";
+    return isReadMethod && readFallbackOn ? "artifacts_read" : "artifacts";
+  }
+  if (host !== "api.anthropic.com") return "pass";
+  if (upperMethod === "POST" && (path === "/v1/messages" || path.startsWith("/v1/messages/"))) {
+    return "inference";
+  }
+  const isArtifactReadPath =
+    path === "/api/artifacts" ||
+    path.startsWith("/api/artifacts/") ||
+    path.startsWith("/api/frame/") ||
+    path.startsWith("/v1/pages/");
+  const isArtifactControlPath =
+    path === "/v1/code/mcp/ccr-artifacts" ||
+    path === "/v1/mcp_servers" ||
+    path.startsWith("/v1/mcp_servers/");
+  if (isArtifactReadPath) {
+    if (!artifactsEnabled) return "pass";
+    return isReadMethod && readFallbackOn ? "artifacts_read" : "artifacts";
+  }
+  if (isArtifactControlPath) {
+    return artifactsEnabled ? "artifacts" : "pass";
+  }
+  if (cfg.pinRc) {
+    if (isRcWorkerPath(path)) {
+      return "rc_worker";
+    }
+    if (
+      path === "/v1/environments/bridge" ||
+      path.startsWith("/v1/environments/") ||
+      path === "/v1/environment_providers" ||
+      path.startsWith("/v1/environment_providers/") ||
+      path.startsWith("/v1/code/") ||
+      path === "/v1/sessions" ||
+      path.startsWith("/v1/sessions/") ||
+      path.startsWith("/v2/ccr-sessions") ||
+      path.startsWith("/v2/session_ingress")
+    ) {
+      return "rc";
+    }
+  }
+  return "pass";
+}
+
+/** Check whether host+path is a buffered JSON-RPC MCP endpoint for artifacts/pages. */
+export function isArtifactsMcpRpcPath(host, cleanPath) {
+  const norm = canonicalizeRequestPath(cleanPath);
+  if (!norm) return false;
+  if (host === "mcp-proxy.anthropic.com") return true;
+  if (host !== "api.anthropic.com") return false;
+  return (
+    norm === "/api/artifacts/mcp" ||
+    norm === "/v1/pages/mcp" ||
+    norm === "/v1/code/mcp/ccr-artifacts"
+  );
+}
+
+/** Detect read-only MCP JSON-RPC tools/call payloads eligible for artifact read fallback. */
+export function isReadOnlyArtifactRpcBody(bodyBuffer) {
+  if (!bodyBuffer || bodyBuffer.length === 0) return false;
+  try {
+    const msg = JSON.parse(bodyBuffer.toString("utf8"));
+    if (!msg || typeof msg !== "object" || Array.isArray(msg)) return false;
+    if (msg.method !== "tools/call") return false;
+    const params = msg.params;
+    if (!params || typeof params !== "object" || Array.isArray(params)) return false;
+    const toolName = String(params.name || "").trim();
+    const isReadToolName = /^(read|get|list|fetch|view)_?artifacts?$/i.test(toolName);
+    const argsObj = params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
+      ? params.arguments
+      : null;
+    const hasAction = Boolean(
+      argsObj &&
+        Object.prototype.hasOwnProperty.call(argsObj, "action") &&
+        argsObj.action !== undefined &&
+        argsObj.action !== null &&
+        String(argsObj.action).trim() !== "",
+    );
+    if (hasAction) {
+      if (String(argsObj.action).trim().toLowerCase() !== "read") return false;
+      return toolName === "artifacts" || isReadToolName;
+    }
+    return isReadToolName;
+  } catch {
+    return false;
+  }
+}
+
+function getHeaderValue(headers, targetLowerName) {
+  if (!headers || typeof headers !== "object") return "";
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === targetLowerName) {
+      const val = Array.isArray(v) ? v[0] : v;
+      return typeof val === "string" ? val : "";
+    }
+  }
+  return "";
+}
+
+/** Extract the raw bearer token from incoming HTTP headers (case-insensitive). */
+export function extractBearerToken(headers) {
+  const raw = getHeaderValue(headers, "authorization").trim();
+  if (!raw) return "";
+  const m = raw.match(/^Bearer\s+(.+)$/i);
+  return m ? m[1].trim() : "";
+}
+
+/**
+ * Rewrite Authorization, strip cookies / x-organization-uuid, and strip cross-account
+ * X-Trusted-Device-Token headers for pinned control-plane requests.
+ */
+export function rewritePinnedHeaders(incomingHeaders, pinnedAuth) {
+  const outHeaders = { ...incomingHeaders };
+  if (!pinnedAuth || !pinnedAuth.accessToken) return outHeaders;
+
+  const incomingToken = extractBearerToken(incomingHeaders);
+  const hasApiKey = Boolean(getHeaderValue(incomingHeaders, "x-api-key").trim());
+  const crossAccount = hasApiKey || !incomingToken || incomingToken !== pinnedAuth.accessToken;
+  let hadOrgHeader = false;
+
+  for (const k of Object.keys(outHeaders)) {
+    const lower = k.toLowerCase();
+    if (lower === "authorization" || lower === "x-api-key" || lower === "cookie") {
+      delete outHeaders[k];
+    } else if (lower === "x-organization-uuid") {
+      hadOrgHeader = true;
+      delete outHeaders[k];
+    } else if (lower === "x-trusted-device-token" && crossAccount) {
+      // A device token attested under another session's account fails 403/binding checks with the pinned Bearer.
+      delete outHeaders[k];
+    }
+  }
+
+  outHeaders.authorization = `Bearer ${pinnedAuth.accessToken}`;
+  if (hadOrgHeader && pinnedAuth.organizationUuid) {
+    outHeaders["x-organization-uuid"] = pinnedAuth.organizationUuid;
+  }
+  return outHeaders;
+}
+
+const HOP_BY_HOP_HEADERS = new Set([
+  "connection",
+  "keep-alive",
+  "proxy-authenticate",
+  "proxy-authorization",
+  "te",
+  "trailers",
+  "transfer-encoding",
+  "upgrade",
+  "proxy-connection",
+]);
+
+function stripHopByHopHeaders(headers, preserveTransferEncoding = false) {
+  const out = {};
+  if (!headers || typeof headers !== "object") return out;
+  const connTokens = new Set();
+  const connVal = getHeaderValue(headers, "connection");
+  if (connVal) {
+    for (const part of connVal.split(",")) {
+      const tok = part.trim().toLowerCase();
+      if (tok) connTokens.add(tok);
+    }
+  }
+  for (const [k, v] of Object.entries(headers)) {
+    const lower = k.toLowerCase();
+    if (preserveTransferEncoding && lower === "transfer-encoding") {
+      out[k] = v;
+      continue;
+    }
+    if (HOP_BY_HOP_HEADERS.has(lower) || connTokens.has(lower)) continue;
+    out[k] = v;
+  }
+  return out;
+}
+
+function sanitizeResponseHeaders(headers) {
+  return stripHopByHopHeaders(headers, false);
+}
+
+function isSseRequest(rawPath, headers, method = "GET") {
+  const path = canonicalizeRequestPath(rawPath) || "/";
+  if (path.endsWith("/stream")) return true;
+  const accept = getHeaderValue(headers, "accept").toLowerCase();
+  if (!accept.includes("text/event-stream")) return false;
+  if (String(method).toUpperCase() === "POST" && accept.includes("application/json")) {
+    return false;
+  }
+  return true;
+}
+
+function readUpstreamBody(upstreamRes, maxBytes = MAX_RETRY_BODY_BYTES) {
+  return new Promise((resolve, reject) => {
+    const declaredLen = Number(upstreamRes.headers?.["content-length"] || 0);
+    if (Number.isFinite(declaredLen) && declaredLen > maxBytes) {
+      upstreamRes.destroy();
+      reject(new Error("personal_pin_upstream_error_body_too_large"));
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+    const finishOk = () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    };
+    const finishErr = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    upstreamRes.on("data", (chunk) => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        upstreamRes.destroy();
+        finishErr(new Error("personal_pin_upstream_error_body_too_large"));
+        return;
+      }
+      chunks.push(chunk);
+    });
+    upstreamRes.once("error", finishErr);
+    upstreamRes.once("end", finishOk);
+    upstreamRes.once("close", () => {
+      if (!settled) {
+        if (upstreamRes.complete) {
+          finishOk();
+        } else {
+          finishErr(new Error("personal_pin_upstream_premature_close"));
+        }
+      }
+    });
+  });
+}
+
+function readBoundedBody(req, maxBytes, res = null) {
+  return new Promise((resolve) => {
+    if (req.readableEnded) {
+      resolve({ ok: true, buffered: true, body: Buffer.alloc(0) });
+      return;
+    }
+    const chunks = [];
+    let total = 0;
+    let settled = false;
+
+    const cleanup = () => {
+      req.removeListener("data", onData);
+      req.removeListener("end", onEnd);
+      req.removeListener("error", onError);
+      req.removeListener("aborted", onAborted);
+      req.removeListener("close", onClose);
+      if (res) res.removeListener("close", onResClose);
+    };
+
+    const finish = (result) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(result);
+    };
+
+    const onData = (chunk) => {
+      total += chunk.length;
+      chunks.push(chunk);
+      if (total > maxBytes) {
+        req.pause();
+        finish({ ok: true, buffered: false, prefixChunks: chunks });
+      }
+    };
+
+    const onEnd = () => finish({ ok: true, buffered: true, body: Buffer.concat(chunks) });
+    const onError = () => finish({ ok: false, buffered: false, prefixChunks: [] });
+    const onAborted = () => finish({ ok: false, buffered: false, prefixChunks: [] });
+    const onClose = () => {
+      if (!req.complete && !req.readableEnded) {
+        finish({ ok: false, buffered: false, prefixChunks: [] });
+      }
+    };
+    const onResClose = () => {
+      if (!res.writableEnded) {
+        finish({ ok: false, buffered: false, prefixChunks: [] });
+      }
+    };
+
+    req.on("data", onData);
+    req.on("end", onEnd);
+    req.on("error", onError);
+    req.on("aborted", onAborted);
+    req.on("close", onClose);
+    if (res) res.on("close", onResClose);
+  });
+}
+
+function prepareBufferedRequestHeaders(headers, method, bodyLen) {
+  const out = stripHopByHopHeaders(headers, false);
+  let hadContentLength = false;
+  for (const k of Object.keys(out)) {
+    const lower = k.toLowerCase();
+    if (lower === "content-length") {
+      hadContentLength = true;
+      delete out[k];
+    }
+  }
+  if (bodyLen > 0 || hadContentLength || method === "POST" || method === "PUT" || method === "PATCH") {
+    out["content-length"] = String(bodyLen);
+  }
+  return out;
+}
+
+function sanitizeReplayHeaders(headers, bodyLen) {
+  const out = sanitizeResponseHeaders(headers);
+  for (const k of Object.keys(out)) {
+    if (k.toLowerCase() === "content-length") {
+      delete out[k];
+    }
+  }
+  out["content-length"] = String(bodyLen);
+  return out;
+}
+
+function serializeUpgradeHead(method, path, headers) {
+  const lines = [`${method} ${path} HTTP/1.1`];
+  for (const [key, val] of Object.entries(headers)) {
+    if (val === undefined) continue;
+    if (Array.isArray(val)) {
+      for (const item of val) lines.push(`${key}: ${item}`);
+    } else {
+      lines.push(`${key}: ${val}`);
+    }
+  }
+  return `${lines.join("\r\n")}\r\n\r\n`;
+}
+
+/** Parse host[:port] including bracketed IPv6 literals ([::1]:443), validating port 1..65535. */
+export function parseHostPort(raw, defaultPort = 443) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || /[\s\x00-\x1f\x7f]/.test(trimmed)) return null;
+
+  let host = "";
+  let port = defaultPort;
+
+  if (trimmed.startsWith("[")) {
+    const closeIdx = trimmed.indexOf("]");
+    if (closeIdx <= 1) return null;
+    host = trimmed.slice(1, closeIdx).toLowerCase();
+    const rest = trimmed.slice(closeIdx + 1);
+    if (rest) {
+      if (!rest.startsWith(":")) return null;
+      const portStr = rest.slice(1);
+      if (!/^\d+$/.test(portStr)) return null;
+      port = Number(portStr);
+    }
+    if (!net.isIPv6(host)) return null;
+  } else {
+    const firstColon = trimmed.indexOf(":");
+    const lastColon = trimmed.lastIndexOf(":");
+    if (firstColon !== lastColon) {
+      // Unbracketed IPv6 literal without port (only allowed if valid IPv6).
+      if (!net.isIPv6(trimmed)) return null;
+      host = trimmed.toLowerCase();
+    } else if (firstColon !== -1) {
+      host = trimmed.slice(0, firstColon).toLowerCase();
+      const portStr = trimmed.slice(firstColon + 1);
+      if (!/^\d+$/.test(portStr)) return null;
+      port = Number(portStr);
+    } else {
+      host = trimmed.toLowerCase();
+    }
+  }
+
+  if (!host || host.includes("/") || host.includes("\\")) return null;
+  if (!Number.isInteger(port) || port < 1 || port > 65535) return null;
+  return { host, port };
+}
+
+function parseIpv4Int(ip) {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let val = 0;
+  for (const p of parts) {
+    if (!/^\d+$/.test(p)) return null;
+    const n = Number(p);
+    if (n < 0 || n > 255) return null;
+    val = ((val << 8) | n) >>> 0;
+  }
+  return val;
+}
+
+function isBlockedIpv4(ip) {
+  const n = parseIpv4Int(ip);
+  if (n === null) return true;
+  const b0 = (n >>> 24) & 0xff;
+  const b1 = (n >>> 16) & 0xff;
+  const b2 = (n >>> 8) & 0xff;
+  if (b0 === 0) return true; // 0.0.0.0/8 unspecified
+  if (b0 === 10) return true; // 10.0.0.0/8 RFC1918
+  if (b0 === 100 && b1 >= 64 && b1 <= 127) return true; // 100.64.0.0/10 CGNAT/Tailscale
+  if (b0 === 127) return true; // 127.0.0.0/8 loopback
+  if (b0 === 169 && b1 === 254) return true; // 169.254.0.0/16 link-local & cloud IMDS
+  if (b0 === 172 && b1 >= 16 && b1 <= 31) return true; // 172.16.0.0/12 RFC1918
+  if (b0 === 192 && b1 === 0 && b2 === 0) return true; // 192.0.0.0/24 IETF protocol assignments
+  if (b0 === 192 && b1 === 0 && b2 === 2) return true; // TEST-NET-1
+  if (b0 === 192 && b1 === 168) return true; // 192.168.0.0/16 RFC1918
+  if (b0 === 198 && (b1 === 18 || b1 === 19)) return true; // 198.18.0.0/15 benchmarking
+  if (b0 >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseIpv6Hextets(ip) {
+  let clean = ip.toLowerCase();
+  const zoneIdx = clean.indexOf("%");
+  if (zoneIdx !== -1) clean = clean.slice(0, zoneIdx);
+
+  const dblIdx = clean.indexOf("::");
+  let headParts = [];
+  let tailParts = [];
+  if (dblIdx !== -1) {
+    if (clean.indexOf("::", dblIdx + 2) !== -1) return null;
+    const headRaw = clean.slice(0, dblIdx);
+    const tailRaw = clean.slice(dblIdx + 2);
+    headParts = headRaw ? headRaw.split(":") : [];
+    tailParts = tailRaw ? tailRaw.split(":") : [];
+  } else {
+    headParts = clean.split(":");
+  }
+
+  const expandParts = (parts) => {
+    const out = [];
+    for (let i = 0; i < parts.length; i += 1) {
+      const part = parts[i];
+      if (part.includes(".")) {
+        if (i !== parts.length - 1) return null;
+        const v4 = parseIpv4Int(part);
+        if (v4 === null) return null;
+        out.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(part)) return null;
+        out.push(parseInt(part, 16));
+      }
+    }
+    return out;
+  };
+
+  const h = expandParts(headParts);
+  const t = expandParts(tailParts);
+  if (!h || !t) return null;
+  if (dblIdx !== -1) {
+    const missing = 8 - (h.length + t.length);
+    if (missing < 1) return null;
+    return [...h, ...new Array(missing).fill(0), ...t];
+  }
+  return h.length === 8 ? h : null;
+}
+
+function isBlockedIpv6(ip) {
+  const groups = parseIpv6Hextets(ip);
+  if (!groups) return true;
+  const allZero = groups.every((g) => g === 0);
+  if (allZero) return true; // :: unspecified
+  const isLoopback = groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1;
+  if (isLoopback) return true; // ::1
+  // IPv4-mapped ::ffff:0:0/96 or IPv4-compatible ::/96
+  const isV4Mapped = groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff;
+  const isV4Compat = groups.slice(0, 6).every((g) => g === 0);
+  if (isV4Mapped || isV4Compat) {
+    const v4 = `${(groups[6] >>> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >>> 8) & 0xff}.${groups[7] & 0xff}`;
+    return isBlockedIpv4(v4);
+  }
+  // 6to4 2002::/16 embedding an IPv4 address
+  if (groups[0] === 0x2002) {
+    const v4 = `${(groups[1] >>> 8) & 0xff}.${groups[1] & 0xff}.${(groups[2] >>> 8) & 0xff}.${groups[2] & 0xff}`;
+    if (isBlockedIpv4(v4)) return true;
+  }
+  if ((groups[0] & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((groups[0] & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((groups[0] & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
+  if ((groups[0] & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+/** Check whether an IP literal or hostname belongs to loopback, link-local/IMDS, private, or ULA ranges. */
+export function isBlockedConnectTarget(host) {
+  const lower = String(host || "").trim().toLowerCase().replace(/^\[|\]$/g, "");
+  if (!lower) return true;
+  if (
+    lower === "localhost" ||
+    lower.endsWith(".localhost") ||
+    lower.endsWith(".local") ||
+    lower.endsWith(".internal")
+  ) {
+    return true;
+  }
+  if (net.isIPv4(lower)) return isBlockedIpv4(lower);
+  if (net.isIPv6(lower)) return isBlockedIpv6(lower);
+  return false;
+}
+
+async function resolveSafeExternalAddress(targetHost, abortSignal = null) {
+  if (net.isIP(targetHost)) {
+    if (isBlockedConnectTarget(targetHost)) {
+      throw new Error("blocked_connect_target");
+    }
+    return { address: targetHost, family: net.isIPv6(targetHost) ? 6 : 4 };
+  }
+  const results = await dnsLookup(targetHost, { all: true });
+  if (abortSignal?.aborted) throw new Error("aborted");
+  if (!results || results.length === 0) throw new Error("dns_lookup_empty");
+  for (const entry of results) {
+    if (isBlockedConnectTarget(entry.address)) {
+      throw new Error("blocked_connect_target");
+    }
+  }
+  return results[0];
+}
+
+function connectDirectTcp(targetHost, targetPort, opts = {}) {
+  const { abortSignal = null, verifyPublicIp = false } = opts;
+  return new Promise((resolveConn, rejectConn) => {
+    if (abortSignal?.aborted) {
+      rejectConn(new Error("aborted"));
+      return;
+    }
+
+    let settled = false;
+    let direct = null;
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      if (direct && !direct.destroyed) direct.destroy();
+      rejectConn(new Error("aborted"));
+    };
+    if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+
+    const cleanupAbort = () => {
+      if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+    };
+
+    const startConnect = (connectHost, family = 0) => {
+      if (settled || abortSignal?.aborted) {
+        onAbort();
+        return;
+      }
+      direct = net.connect({ host: connectHost, port: targetPort, ...(family ? { family } : {}) });
+      direct.setTimeout(CONNECT_TIMEOUT_MS);
+      direct.once("connect", () => {
+        if (settled) {
+          direct.destroy();
+          return;
+        }
+        settled = true;
+        cleanupAbort();
+        direct.setTimeout(0);
+        resolveConn({ socket: direct, via: "direct" });
+      });
+      direct.once("timeout", () => direct.destroy(new Error("direct_connect_timeout")));
+      direct.once("error", (err) => {
+        if (settled) return;
+        settled = true;
+        cleanupAbort();
+        rejectConn(err);
+      });
+    };
+
+    if (verifyPublicIp) {
+      resolveSafeExternalAddress(targetHost, abortSignal).then(
+        (resolved) => startConnect(resolved.address, resolved.family),
+        (err) => {
+          if (settled) return;
+          settled = true;
+          cleanupAbort();
+          rejectConn(err);
+        },
+      );
+    } else {
+      startConnect(targetHost);
+    }
+  });
+}
+
+function connectUpstreamTunnel(
+  targetHost,
+  targetPort,
+  upstreamProxyPort = DEFAULT_UPSTREAM_PROXY_PORT,
+  opts = {},
+) {
+  const { allowDirectFallback = true, abortSignal = null, verifyPublicIp = false } = opts;
+  if (!upstreamProxyPort) {
+    return connectDirectTcp(targetHost, targetPort, { abortSignal, verifyPublicIp });
+  }
+  return new Promise((resolveConn, rejectConn) => {
+    if (abortSignal?.aborted) {
+      rejectConn(new Error("aborted"));
+      return;
+    }
+
+    const proxySock = net.connect(upstreamProxyPort, "127.0.0.1");
+    proxySock.setTimeout(CONNECT_TIMEOUT_MS);
+    let settled = false;
+    let handedOff = false;
+
+    const cleanupAbort = () => {
+      if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+    };
+
+    const onAbort = () => {
+      if (settled) return;
+      settled = true;
+      proxySock.destroy();
+      rejectConn(new Error("aborted"));
+    };
+    if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+
+    const failOrFallback = (reason) => {
+      if (settled) return;
+      settled = true;
+      cleanupAbort();
+      proxySock.destroy();
+      if (!allowDirectFallback || abortSignal?.aborted) {
+        rejectConn(reason instanceof Error ? reason : new Error(String(reason || "upstream_proxy_connect_failed")));
+        return;
+      }
+      connectDirectTcp(targetHost, targetPort, { abortSignal, verifyPublicIp }).then(resolveConn, rejectConn);
+    };
+
+    // Guard socket against uncaught 'error' after handoff until caller attaches its own listener.
+    const guardError = (err) => {
+      if (!handedOff) failOrFallback(err);
+    };
+    proxySock.on("error", guardError);
+    proxySock.once("timeout", () => failOrFallback(new Error("upstream_proxy_timeout")));
+    proxySock.once("close", () => failOrFallback(new Error("upstream_proxy_closed")));
+    proxySock.once("connect", () => {
+      const hostFmt = net.isIPv6(targetHost) ? `[${targetHost}]` : targetHost;
+      proxySock.write(
+        `CONNECT ${hostFmt}:${targetPort} HTTP/1.1\r\nHost: ${hostFmt}:${targetPort}\r\n\r\n`,
+      );
+      let buf = Buffer.alloc(0);
+      const onData = (chunk) => {
+        buf = Buffer.concat([buf, chunk]);
+        const idx = buf.indexOf("\r\n\r\n");
+        if (idx === -1) {
+          if (buf.length > 16 * 1024) {
+            proxySock.removeListener("data", onData);
+            failOrFallback(new Error("upstream_proxy_header_too_large"));
+          }
+          return;
+        }
+        proxySock.removeListener("data", onData);
+        const head = buf.subarray(0, idx).toString("latin1");
+        const rest = buf.subarray(idx + 4);
+        if (/^HTTP\/1\.[01]\s+200\b/i.test(head)) {
+          settled = true;
+          handedOff = true;
+          cleanupAbort();
+          proxySock.setTimeout(0);
+          proxySock.removeAllListeners("timeout");
+          proxySock.removeAllListeners("close");
+          if (rest.length > 0) proxySock.unshift(rest);
+          resolveConn({ socket: proxySock, via: `upstream-proxy:${upstreamProxyPort}` });
+        } else {
+          failOrFallback(new Error(`upstream_proxy_rejected_${head.split("\r\n")[0]}`));
+        }
+      };
+      proxySock.on("data", onData);
+    });
+  });
+}
+
+function connectUpstreamTlsSocket(connectSpec, servername, caList, abortSignal = null) {
+  const { tcpHost, tcpPort, viaProxy, upstreamProxyPort, allowDirectFallback } = connectSpec;
+  const opener = viaProxy
+    ? connectUpstreamTunnel(tcpHost, tcpPort, upstreamProxyPort, { allowDirectFallback, abortSignal })
+    : connectDirectTcp(tcpHost, tcpPort, { abortSignal });
+
+  return opener.then(({ socket }) => {
+    return new Promise((resolveTls, rejectTls) => {
+      if (abortSignal?.aborted) {
+        socket.destroy();
+        rejectTls(new Error("aborted"));
+        return;
+      }
+
+      let tlsSettled = false;
+      const tlsSock = tls.connect({
+        socket,
+        servername,
+        ca: caList,
+        ALPNProtocols: ["http/1.1"],
+      });
+      tlsSock.setTimeout(CONNECT_TIMEOUT_MS);
+
+      const fail = (err) => {
+        if (tlsSettled) return;
+        tlsSettled = true;
+        if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+        tlsSock.destroy();
+        rejectTls(err);
+      };
+      const onAbort = () => fail(new Error("aborted"));
+      if (abortSignal) abortSignal.addEventListener("abort", onAbort, { once: true });
+
+      const onTimeout = () => fail(new Error("upstream_tls_timeout"));
+      tlsSock.once("timeout", onTimeout);
+      tlsSock.once("error", fail);
+      tlsSock.once("secureConnect", () => {
+        if (tlsSettled) return;
+        if (abortSignal?.aborted) {
+          fail(new Error("aborted"));
+          return;
+        }
+        tlsSettled = true;
+        if (abortSignal) abortSignal.removeEventListener("abort", onAbort);
+        tlsSock.setTimeout(0);
+        tlsSock.removeListener("error", fail);
+        tlsSock.removeListener("timeout", onTimeout);
+        // Acknowledge peer FIN promptly on pooled sockets to avoid CLOSE-WAIT leakage.
+        tlsSock.once("end", () => {
+          if (!tlsSock.writableEnded && !tlsSock.destroyed) tlsSock.end();
+        });
+        resolveTls(tlsSock);
+      });
+    });
+  });
+}
+
+function resolveUpstreamTarget(host, port, upstreamHostMap) {
+  if (!upstreamHostMap) return { host, port, servername: host, mapped: false };
+  let mapped = null;
+  if (typeof upstreamHostMap === "function") mapped = upstreamHostMap(host, port);
+  else if (upstreamHostMap instanceof Map) mapped = upstreamHostMap.get(host);
+  else if (typeof upstreamHostMap === "object") mapped = upstreamHostMap[host];
+  if (!mapped) return { host, port, servername: host, mapped: false };
+  return {
+    host: mapped.host || host,
+    port: Number(mapped.port || port),
+    servername: mapped.servername || host,
+    mapped: true,
+  };
+}
+
+function isAllowedLocalControlHost(rawHostHeader, boundPort) {
+  if (typeof rawHostHeader !== "string" || !rawHostHeader.trim()) return false;
+  const parsed = parseHostPort(rawHostHeader, 80);
+  if (!parsed) return false;
+  if (parsed.port !== boundPort) return false;
+  return parsed.host === "127.0.0.1" || parsed.host === "localhost" || parsed.host === "::1";
+}
+
+function isAllowedLocalControlOrigin(req, boundPort) {
+  const secFetchSite = getHeaderValue(req.headers, "sec-fetch-site").trim().toLowerCase();
+  if (secFetchSite && secFetchSite !== "same-origin" && secFetchSite !== "none") {
+    return false;
+  }
+  const origin = getHeaderValue(req.headers, "origin").trim();
+  if (!origin) return true;
+  if (origin === "null") return false;
+  try {
+    const u = new URL(origin);
+    if (u.protocol !== "http:") return false;
+    const uPort = u.port ? Number(u.port) : 80;
+    if (uPort !== boundPort) return false;
+    return u.hostname === "127.0.0.1" || u.hostname === "localhost" || u.hostname === "[::1]";
+  } catch {
+    return false;
+  }
+}
+
+function constantTimeStringEqual(a, b) {
+  const da = createHash("sha256").update(String(a || "")).digest();
+  const db = createHash("sha256").update(String(b || "")).digest();
+  return timingSafeEqual(da, db);
+}
+
+function verifyControlAuth(req, controlToken) {
+  const nonce = getHeaderValue(req.headers, "x-personal-pin-nonce").trim();
+  const clientProof = getHeaderValue(req.headers, "x-personal-pin-client-proof").trim();
+  const serverProof =
+    nonce && /^[a-f0-9_-]{16,128}$/i.test(nonce)
+      ? createHmac("sha256", controlToken).update(`server:${nonce}`).digest("hex")
+      : "";
+
+  const bearer = extractBearerToken(req.headers);
+  if (bearer && constantTimeStringEqual(bearer, controlToken)) {
+    return { ok: true, serverProof };
+  }
+  if (nonce && clientProof && /^[a-f0-9_-]{16,128}$/i.test(nonce)) {
+    const expected = createHmac("sha256", controlToken).update(`client:${nonce}`).digest("hex");
+    if (constantTimeStringEqual(clientProof, expected)) {
+      return { ok: true, serverProof };
+    }
+  }
+  return { ok: false, serverProof: "" };
+}
+
+/** Build and bind the local MITM CONNECT proxy server + authenticated health/config endpoints. */
+export async function createPinServer(cfg, deps = {}) {
+  const certDir = deps.certDir || CERT_DIR;
+  const ca =
+    deps.caCertPath && deps.caKeyPath && existsSync(deps.caCertPath) && existsSync(deps.caKeyPath)
+      ? (() => {
+          assertNotSymlink(deps.caCertPath, "CA cert");
+          assertNotSymlink(deps.caKeyPath, "CA key");
+          return { caCertPath: deps.caCertPath, caKeyPath: deps.caKeyPath, source: "custom" };
+        })()
+      : ensureLocalCa(
+          certDir,
+          deps.caCertPath !== undefined ? deps.caCertPath : UPSTREAM_CA_CERT,
+          deps.caKeyPath !== undefined ? deps.caKeyPath : UPSTREAM_CA_KEY,
+        );
+  const caCertPath = ca.caCertPath;
+  const caKeyPath = ca.caKeyPath;
+  const logFile = deps.logFile || LOG_FILE;
+  const logFn = deps.logFn || ((msg) => appendLog(msg, logFile));
+  const controlToken = deps.controlToken || randomBytes(32).toString("hex");
+
+  const disableUpstreamProxy = Boolean(deps.disableUpstreamProxy || deps.disableLlmtrim);
+  const upstreamProxyPort = disableUpstreamProxy
+    ? 0
+    : deps.upstreamProxyPort !== undefined
+      ? deps.upstreamProxyPort
+      : deps.llmtrimPort !== undefined
+        ? deps.llmtrimPort
+        : cfg.upstreamProxyPort !== undefined
+          ? cfg.upstreamProxyPort
+          : cfg.llmtrimPort !== undefined
+            ? cfg.llmtrimPort
+            : DEFAULT_UPSTREAM_PROXY_PORT;
+  const upstreamHostMap = deps.upstreamHostMap || null;
+  const allowConnectHosts = new Set(
+    Array.isArray(deps.allowConnectHosts) ? deps.allowConnectHosts.map((h) => String(h).toLowerCase()) : [],
+  );
+
+  const isIsolatedTestDeps = Boolean(
+    deps.credsPath || deps.defaultCredsPath || deps.accountsBaseDir || deps.upstreamHostMap,
+  );
+  const configFile = deps.configFile !== undefined ? deps.configFile : isIsolatedTestDeps ? null : CONFIG_FILE;
+
+  const liveCfg = {
+    account: "default",
+    email: "",
+    pinRc: true,
+    upstreamDirect: true,
+    ...cfg,
+  };
+  assertValidAccountName(String(liveCfg.account || "default").trim(), "account");
+  liveCfg.account = String(liveCfg.account || "default").trim();
+  liveCfg.email = typeof liveCfg.email === "string" ? sanitizeText(liveCfg.email.trim(), 254) : "";
+
+  if (configFile) {
+    const saved = loadPersistedConfig(configFile);
+    if (!liveCfg.artifactModeExplicit && saved.artifactMode) {
+      liveCfg.artifactMode = saved.artifactMode;
+    }
+    if (!liveCfg.accountExplicit && saved.account) {
+      liveCfg.account = saved.account;
+    }
+    if (!liveCfg.emailExplicit && saved.email !== undefined) {
+      liveCfg.email = saved.email;
+    }
+  }
+  const initialMode = resolveEffectiveArtifactMode(liveCfg);
+  liveCfg.artifactMode = initialMode;
+  liveCfg.pinArtifacts = initialMode !== "off";
+  liveCfg.artifactReadFallback = initialMode === "all-to-one" || initialMode === "all-to-all";
+
+  const apiLeaf = ensureLeafCertForHost("api.anthropic.com", certDir, caCertPath, caKeyPath);
+  const mcpLeaf = ensureLeafCertForHost("mcp-proxy.anthropic.com", certDir, caCertPath, caKeyPath);
+  const tlsContexts = new Map([
+    ["api.anthropic.com", tls.createSecureContext(apiLeaf)],
+    ["mcp-proxy.anthropic.com", tls.createSecureContext(mcpLeaf)],
+  ]);
+
+  // Never trust our own standalone MITM CA for upstream connections.
+  const caList = [...tls.rootCertificates];
+  if (deps.upstreamCaCert) caList.push(deps.upstreamCaCert);
+  if (ca.source === "custom" && upstreamProxyPort > 0 && existsSync(caCertPath)) {
+    caList.push(readFileSync(caCertPath, "utf8"));
+  }
+
+  const stats = {
+    startedAt: new Date().toISOString(),
+    account: liveCfg.account,
+    email: liveCfg.email,
+    port: liveCfg.port,
+    artifactMode: liveCfg.artifactMode,
+    pinArtifacts: liveCfg.pinArtifacts,
+    pinRc: liveCfg.pinRc,
+    artifactReadFallbackEnabled: liveCfg.artifactReadFallback,
+    upstreamDirect: liveCfg.upstreamDirect !== false,
+    counts: { inference: 0, artifacts: 0, artifacts_read: 0, rc: 0, rc_worker: 0, pass: 0 },
+    artifactReadFallback: {
+      attempts: 0,
+      hits: 0,
+      lastAccount: null,
+      lastPath: null,
+    },
+    auth401: {
+      detected: 0,
+      diskReloads: 0,
+      refreshes: 0,
+      recoveries: 0,
+      failures: 0,
+      lastAt: null,
+      lastPath: null,
+    },
+    lastRefresh: { at: null, ok: null, error: null },
+    lastPinnedAt: null,
+    lastPinnedPath: null,
+  };
+
+  function syncDerivedCfg() {
+    const mode = resolveEffectiveArtifactMode(liveCfg);
+    liveCfg.artifactMode = mode;
+    liveCfg.pinArtifacts = mode !== "off";
+    liveCfg.artifactReadFallback = mode === "all-to-one" || mode === "all-to-all";
+    stats.artifactMode = mode;
+    stats.account = liveCfg.account;
+    stats.email = liveCfg.email;
+    stats.pinRc = Boolean(liveCfg.pinRc);
+    stats.pinArtifacts = liveCfg.pinArtifacts;
+    stats.artifactReadFallbackEnabled = liveCfg.artifactReadFallback;
+    stats.upstreamDirect = liveCfg.upstreamDirect !== false;
+  }
+
+  const discoverAccountsFn =
+    typeof deps.discoverAccounts === "function"
+      ? deps.discoverAccounts
+      : (baseDir, excludeAcct) =>
+          discoverClaudeAccounts(baseDir, excludeAcct, deps.defaultCredsPath, {
+            platform: deps.platform,
+            readKeychainFn: deps.readKeychainFn,
+          });
+
+  const authStores = new Map();
+  const safeCanonicalPath = (p) => {
+    try {
+      return realpathSync(p);
+    } catch {
+      return resolve(p);
+    }
+  };
+
+  function resolvePathsForAccount(acct, overrideCredsPath, overrideClaudeJsonPath) {
+    assertValidAccountName(acct, "account");
+    const isPrimary = acct === liveCfg.account;
+    let cPath;
+    if (overrideCredsPath) cPath = overrideCredsPath;
+    else if (typeof deps.credsPath === "function") cPath = deps.credsPath(acct);
+    else if (isPrimary && typeof deps.credsPath === "string" && deps.credsPath) cPath = deps.credsPath;
+    else if (acct === "default" && deps.defaultCredsPath) cPath = deps.defaultCredsPath;
+    else if (deps.accountsBaseDir && acct !== "default") {
+      cPath = resolveAccountSubpath(acct, ".credentials.json", deps.accountsBaseDir);
+    } else {
+      cPath = credsPathForAccount(acct);
+    }
+
+    let cjPath;
+    if (overrideClaudeJsonPath) cjPath = overrideClaudeJsonPath;
+    else if (typeof deps.claudeJsonPath === "function") cjPath = deps.claudeJsonPath(acct);
+    else if (isPrimary && typeof deps.claudeJsonPath === "string" && deps.claudeJsonPath) cjPath = deps.claudeJsonPath;
+    else if (acct === "default" && deps.defaultClaudeJsonPath) cjPath = deps.defaultClaudeJsonPath;
+    else if (deps.accountsBaseDir && acct !== "default") {
+      cjPath = resolveAccountSubpath(acct, ".claude.json", deps.accountsBaseDir);
+    } else {
+      cjPath = claudeJsonPathForAccount(acct);
+    }
+
+    return { credsPath: cPath, claudeJsonPath: cjPath };
+  }
+
+  function getAuthStore(account, overrideCredsPath, overrideClaudeJsonPath) {
+    const acct = account || liveCfg.account;
+    const { credsPath: resolvedCreds, claudeJsonPath: resolvedClaudeJson } = resolvePathsForAccount(
+      acct,
+      overrideCredsPath,
+      overrideClaudeJsonPath,
+    );
+    const storeKey = `${safeCanonicalPath(resolvedCreds)}\0${safeCanonicalPath(resolvedClaudeJson)}`;
+
+    if (authStores.has(storeKey)) {
+      const existing = authStores.get(storeKey);
+      existing.accounts.add(acct);
+      // Maintain LRU order in Map
+      authStores.delete(storeKey);
+      authStores.set(storeKey, existing);
+      return existing.store;
+    }
+
+    if (authStores.size >= MAX_AUTH_STORES) {
+      const primaryKey = `${safeCanonicalPath(resolvePathsForAccount(liveCfg.account).credsPath)}\0${safeCanonicalPath(resolvePathsForAccount(liveCfg.account).claudeJsonPath)}`;
+      for (const oldestKey of authStores.keys()) {
+        if (oldestKey !== primaryKey) {
+          authStores.delete(oldestKey);
+          break;
+        }
+      }
+    }
+
+    const accounts = new Set([acct]);
+    const store = createAuthStore({
+      credsPath: (requestedAcct) => resolvePathsForAccount(requestedAcct, overrideCredsPath, overrideClaudeJsonPath).credsPath,
+      claudeJsonPath: (requestedAcct) =>
+        resolvePathsForAccount(requestedAcct, overrideCredsPath, overrideClaudeJsonPath).claudeJsonPath,
+      refreshOAuthFn: deps.refreshOAuthFn,
+      stats: () => (accounts.has(liveCfg.account) ? stats : null),
+      logFn,
+      refreshMarginMs: deps.refreshMarginMs,
+      minValidAfterReloadMs: deps.minValidAfterReloadMs,
+      nowFn: deps.nowFn,
+      platform: deps.platform,
+      readKeychainFn: deps.readKeychainFn,
+      writeKeychainFn: deps.writeKeychainFn,
+    });
+    authStores.set(storeKey, { store, accounts });
+    return store;
+  }
+
+  // Ensure initial primary store exists immediately
+  getAuthStore(liveCfg.account);
+
+  function createUpstreamAgent(useDirect) {
+    const agent = new https.Agent({
+      keepAlive: true,
+      maxSockets: MAX_UPSTREAM_SOCKETS,
+      maxFreeSockets: 32,
+      timeout: 60_000,
+    });
+    let agentDestroyed = false;
+    const inFlightAborts = new Set();
+    const origDestroy = agent.destroy.bind(agent);
+    const origCreateSocket = agent.createSocket.bind(agent);
+
+    agent.destroy = () => {
+      agentDestroyed = true;
+      for (const ac of inFlightAborts) ac.abort();
+      inFlightAborts.clear();
+      return origDestroy();
+    };
+
+    agent.createSocket = (req, options, cb) => {
+      const ac = new AbortController();
+      inFlightAborts.add(ac);
+      const abortNow = () => ac.abort();
+      if (agentDestroyed || req.destroyed) {
+        ac.abort();
+      } else {
+        req.once("close", abortNow);
+        req.once("error", abortNow);
+      }
+      const wrappedOptions = {
+        ...options,
+        _abortController: ac,
+        _isAborted: () => agentDestroyed || req.destroyed || ac.signal.aborted,
+      };
+      return origCreateSocket(req, wrappedOptions, (err, sock) => {
+        inFlightAborts.delete(ac);
+        req.removeListener("close", abortNow);
+        req.removeListener("error", abortNow);
+        if (!err && (agentDestroyed || req.destroyed) && sock) {
+          if (!sock.destroyed) sock.destroy();
+          agent.removeSocket(sock, wrappedOptions);
+          cb(new Error("aborted"));
+          return;
+        }
+        cb(err, sock);
+      });
+    };
+
+    agent.createConnection = (options, callback) => {
+      const ac = options._abortController || new AbortController();
+      const isAborted = options._isAborted || (() => agentDestroyed || ac.signal.aborted);
+      if (isAborted()) {
+        callback(new Error("aborted"));
+        return undefined;
+      }
+      const rawHost = options.servername || options.host || "api.anthropic.com";
+      const rawPort = Number(options.port || 443);
+      const target = resolveUpstreamTarget(rawHost, rawPort, upstreamHostMap);
+      connectUpstreamTlsSocket(
+        {
+          tcpHost: target.host,
+          tcpPort: target.port,
+          viaProxy: !useDirect && Boolean(upstreamProxyPort) && !upstreamHostMap,
+          upstreamProxyPort,
+          allowDirectFallback: liveCfg.upstreamDirect !== false,
+        },
+        target.servername,
+        caList,
+        ac.signal,
+      ).then(
+        (tlsSock) => {
+          if (isAborted()) {
+            if (!tlsSock.destroyed) tlsSock.destroy();
+            callback(new Error("aborted"));
+            return;
+          }
+          callback(null, tlsSock);
+        },
+        (err) => callback(err),
+      );
+      return undefined;
+    };
+    return agent;
+  }
+
+  const directUpstreamAgent = createUpstreamAgent(true);
+  const proxiedUpstreamAgent = createUpstreamAgent(false);
+
+  function countPool(agent) {
+    const countMap = (map) => Object.values(map).reduce((acc, list) => acc + list.length, 0);
+    return {
+      activeSockets: countMap(agent.sockets),
+      freeSockets: countMap(agent.freeSockets),
+      queuedRequests: countMap(agent.requests),
+    };
+  }
+
+  function poolStats() {
+    const d = countPool(directUpstreamAgent);
+    const p = countPool(proxiedUpstreamAgent);
+    return {
+      activeSockets: d.activeSockets + p.activeSockets,
+      freeSockets: d.freeSockets + p.freeSockets,
+      queuedRequests: d.queuedRequests + p.queuedRequests,
+      maxSockets: MAX_UPSTREAM_SOCKETS,
+      direct: d,
+      upstreamProxy: p,
+    };
+  }
+
+  const activeSockets = new Set();
+  const tunnelTargets = new WeakMap();
+  function trackSocket(sock) {
+    activeSockets.add(sock);
+    sock.once("close", () => activeSockets.delete(sock));
+  }
+
+  function buildHealthSnapshot() {
+    const activeStore = getAuthStore(liveCfg.account);
+    const disk = activeStore.readDiskAuth(liveCfg.account);
+    const cached = activeStore.getCachedSnapshot();
+    const caTrusted = isCaTrustedInEnv(caCertPath);
+    return {
+      ok: true,
+      pid: process.pid,
+      ...stats,
+      port: actualPort(),
+      pool: poolStats(),
+      credsExists: Boolean(disk),
+      tokenExpiresAt: safeIsoDate(disk?.expiresAt),
+      cachedTokenExpiresAt: safeIsoDate(cached.expiresAt),
+      organizationPinned: Boolean(disk?.organizationUuid || cached.organizationUuid),
+      caCertPath,
+      caSource: ca.source,
+      caTrusted,
+      upstreamProxyPort,
+      llmtrimPort: upstreamProxyPort,
+      logFile,
+    };
+  }
+
+  async function writePrefixThenPipe(req, upstreamReq, prefixChunks, shouldAbort) {
+    try {
+      for (const chunk of prefixChunks) {
+        if (shouldAbort()) return;
+        const ok = upstreamReq.write(chunk);
+        if (!ok) {
+          await new Promise((resolveDrain) => {
+            const done = () => {
+              upstreamReq.removeListener("drain", done);
+              upstreamReq.removeListener("close", done);
+              upstreamReq.removeListener("error", done);
+              resolveDrain();
+            };
+            upstreamReq.once("drain", done);
+            upstreamReq.once("close", done);
+            upstreamReq.once("error", done);
+          });
+        }
+      }
+      if (shouldAbort()) return;
+      if (req.readableEnded) {
+        if (!upstreamReq.writableEnded && !upstreamReq.destroyed) upstreamReq.end();
+      } else {
+        req.resume();
+        req.pipe(upstreamReq);
+      }
+    } catch {}
+  }
+
+  const mitmHttpsServer = https.createServer(
+    {
+      allowHalfOpen: true,
+      key: apiLeaf.key,
+      cert: apiLeaf.cert,
+      SNICallback(servername, cb) {
+        const sni = String(servername || "").toLowerCase();
+        const ctx = tlsContexts.get(sni);
+        if (!ctx) {
+          cb(new Error("unrecognized_sni_host"));
+          return;
+        }
+        cb(null, ctx);
+      },
+    },
+    async (req, res) => {
+      try {
+        const parsedHost = parseHostPort(req.headers.host, 443);
+        if (!parsedHost || !INTERCEPT_HOSTS.has(parsedHost.host) || parsedHost.port !== 443) {
+          res.writeHead(parsedHost ? 421 : 400, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify({ error: "invalid_host_header" }));
+          return;
+        }
+        const host = parsedHost.host;
+        const tunnelHost = req.socket?._connectTargetHost || "";
+        const sniHost = typeof req.socket?.servername === "string" ? req.socket.servername.toLowerCase() : "";
+        if ((tunnelHost && host !== tunnelHost) || (sniHost && host !== sniHost)) {
+          res.writeHead(421, { "Content-Type": "application/json", Connection: "close" });
+          res.end(JSON.stringify({ error: "misdirected_host" }));
+          return;
+        }
+
+        const method = (req.method || "GET").toUpperCase();
+        const path = req.url || "/";
+        const cleanPath = canonicalizeRequestPath(path);
+        if (!cleanPath || hasPathTraversalSegments(path)) {
+          res.writeHead(400, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "invalid_request_path" }));
+          return;
+        }
+
+        const reqMode = liveCfg.artifactMode;
+        const reqAccount = liveCfg.account;
+        const activeAuthStore = getAuthStore(reqAccount);
+
+        const rawKind = classifyRoute(host, method, path, liveCfg);
+        const kind =
+          (rawKind === "rc" || rawKind === "artifacts" || rawKind === "artifacts_read") &&
+          isJwtBearer(getHeaderValue(req.headers, "authorization"))
+            ? "rc_worker"
+            : rawKind;
+        stats.counts[kind] = (stats.counts[kind] || 0) + 1;
+
+        const isPinnedKind = kind === "rc" || kind === "artifacts" || kind === "artifacts_read";
+        const shouldPinPrimaryAuth =
+          kind === "rc" ||
+          ((kind === "artifacts" || kind === "artifacts_read") && reqMode !== "all-to-all" && reqMode !== "off");
+        const sse = isSseRequest(path, req.headers, method);
+        const useDirect =
+          stats.upstreamDirect &&
+          (kind === "rc" || kind === "rc_worker" || kind === "artifacts" || kind === "artifacts_read");
+        const selectedAgent = useDirect ? directUpstreamAgent : proxiedUpstreamAgent;
+
+        let finished = false;
+        let clientAborted = false;
+        let currentUpstreamReq = null;
+        const isResponseClosed = () => clientAborted || res.destroyed || res.writableEnded;
+        const abortUpstream = () => {
+          if (!finished && currentUpstreamReq && !currentUpstreamReq.destroyed) {
+            currentUpstreamReq.destroy();
+          }
+        };
+        req.on("error", () => {
+          clientAborted = true;
+          abortUpstream();
+        });
+        req.on("aborted", () => {
+          clientAborted = true;
+          abortUpstream();
+        });
+        res.on("close", () => {
+          if (!res.writableEnded) {
+            clientAborted = true;
+            abortUpstream();
+          }
+        });
+
+        let pinnedAuth = null;
+        if (shouldPinPrimaryAuth) {
+          pinnedAuth = await activeAuthStore.getPinnedAuth(reqAccount);
+          if (isResponseClosed()) return;
+          if (pinnedAuth?.accessToken) {
+            stats.lastPinnedAt = new Date().toISOString();
+            stats.lastPinnedPath = sanitizeText(`${method} ${host}${cleanPath}`, 300);
+          }
+        }
+
+        const readFallbackEnabled = reqMode === "all-to-one" || reqMode === "all-to-all";
+        const isArtifactReadRoute = kind === "artifacts_read";
+        const isArtifactRpcPostRoute =
+          kind === "artifacts" && method === "POST" && isArtifactsMcpRpcPath(host, cleanPath);
+        const couldUseReadFallback = readFallbackEnabled && (isArtifactReadRoute || isArtifactRpcPostRoute);
+
+        const contentLen = Number(getHeaderValue(req.headers, "content-length") || 0);
+        const wantBufferForRetry =
+          isPinnedKind &&
+          (Boolean(pinnedAuth?.accessToken) || couldUseReadFallback) &&
+          !sse &&
+          !(Number.isFinite(contentLen) && contentLen > MAX_RETRY_BODY_BYTES);
+
+        let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
+        if (wantBufferForRetry) {
+          bodyPlan = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
+          if (!bodyPlan.ok || isResponseClosed()) return;
+        }
+
+        const canRetry = wantBufferForRetry && bodyPlan.buffered;
+        const readFallbackEligible =
+          canRetry &&
+          readFallbackEnabled &&
+          (isArtifactReadRoute || (isArtifactRpcPostRoute && isReadOnlyArtifactRpcBody(bodyPlan.body)));
+
+        const sendMissingPinnedCreds503 = () => {
+          finished = true;
+          if (isResponseClosed() || res.headersSent) return;
+          res.writeHead(503, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "personal_pin_missing_pinned_credentials",
+              account: reqAccount,
+              message: `Pinned credentials for account "${reqAccount}" are missing or expired.`,
+            }),
+          );
+        };
+
+        const dispatchSingleRequest = (outHeaders, captureStatusFn, onBeforePipe = null) => {
+          return new Promise((resolve) => {
+            if (isResponseClosed() || res.headersSent) {
+              resolve({ kind: "closed" });
+              return;
+            }
+
+            let reqSettled = false;
+            let upstreamResRef = null;
+            const settle = (result) => {
+              if (reqSettled) return;
+              reqSettled = true;
+              res.removeListener("error", onResError);
+              resolve(result);
+            };
+            const onResError = () => {
+              clientAborted = true;
+              if (upstreamResRef && !upstreamResRef.destroyed) upstreamResRef.destroy();
+              if (!upstreamReq.destroyed) upstreamReq.destroy();
+              settle({ kind: "closed" });
+            };
+            res.on("error", onResError);
+
+            const requestHeaders = bodyPlan.buffered
+              ? prepareBufferedRequestHeaders(outHeaders, method, bodyPlan.body.length)
+              : stripHopByHopHeaders(outHeaders, true);
+
+            const upstreamReq = https.request(
+              {
+                hostname: host,
+                port: 443,
+                path,
+                method,
+                headers: requestHeaders,
+                agent: selectedAgent,
+              },
+              (upstreamRes) => {
+                upstreamResRef = upstreamRes;
+                if (isResponseClosed() || res.headersSent) {
+                  upstreamRes.destroy();
+                  settle({ kind: "closed" });
+                  return;
+                }
+                const statusCode = upstreamRes.statusCode || 502;
+                if (captureStatusFn && captureStatusFn(statusCode)) {
+                  readUpstreamBody(upstreamRes, MAX_RETRY_BODY_BYTES).then(
+                    (body) => settle({ kind: "captured", statusCode, headers: upstreamRes.headers, body }),
+                    (err) => settle({ kind: "upstream_read_error", err }),
+                  );
+                  return;
+                }
+
+                const respCt = String(upstreamRes.headers["content-type"] || "").toLowerCase();
+                if (respCt.includes("text/event-stream")) {
+                  upstreamReq.setTimeout(0);
+                }
+                if (onBeforePipe) {
+                  onBeforePipe(statusCode);
+                }
+                if (isResponseClosed() || res.headersSent) {
+                  upstreamRes.destroy();
+                  settle({ kind: "closed" });
+                  return;
+                }
+
+                res.writeHead(statusCode, sanitizeResponseHeaders(upstreamRes.headers));
+                upstreamRes.once("end", () => {
+                  finished = true;
+                  settle({ kind: "piped", statusCode });
+                });
+                upstreamRes.once("error", () => {
+                  finished = true;
+                  if (!res.destroyed) res.destroy();
+                  settle({ kind: "piped_error", statusCode });
+                });
+                upstreamRes.once("close", () => {
+                  if (reqSettled) return;
+                  finished = true;
+                  if (upstreamRes.complete) {
+                    if (!res.writableEnded && !res.destroyed) res.end();
+                    settle({ kind: "piped", statusCode });
+                  } else {
+                    if (!res.destroyed) res.destroy();
+                    settle({ kind: "piped_error", statusCode });
+                  }
+                });
+                upstreamRes.pipe(res);
+              },
+            );
+
+            currentUpstreamReq = upstreamReq;
+            if (!sse) {
+              upstreamReq.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+                upstreamReq.destroy(new Error("personal_pin_upstream_timeout"));
+              });
+            } else {
+              upstreamReq.setTimeout(0);
+            }
+
+            const cleanupReqPipe = () => {
+              if (!bodyPlan.buffered) {
+                try {
+                  req.unpipe(upstreamReq);
+                } catch {}
+                if (!req.destroyed) req.destroy();
+              }
+            };
+
+            upstreamReq.on("error", (err) => {
+              cleanupReqPipe();
+              if (currentUpstreamReq !== upstreamReq) return;
+              settle({ kind: "request_error", err });
+            });
+            upstreamReq.once("close", () => {
+              if (!reqSettled && !upstreamResRef) {
+                cleanupReqPipe();
+                if (currentUpstreamReq === upstreamReq) {
+                  settle({ kind: "request_error", err: new Error("personal_pin_upstream_closed") });
+                } else {
+                  settle({ kind: "closed" });
+                }
+              }
+            });
+
+            if (bodyPlan.buffered) {
+              upstreamReq.end(bodyPlan.body);
+            } else {
+              writePrefixThenPipe(
+                req,
+                upstreamReq,
+                bodyPlan.prefixChunks,
+                () => reqSettled || isResponseClosed() || upstreamReq.destroyed,
+              );
+            }
+          });
+        };
+
+        const replayCapturedError = (errResp) => {
+          finished = true;
+          if (isResponseClosed() || res.headersSent) return;
+          res.writeHead(errResp.statusCode || 502, sanitizeReplayHeaders(errResp.headers, errResp.body.length));
+          res.end(errResp.body);
+        };
+
+        const sendUpstreamError502 = (err) => {
+          finished = true;
+          if (isResponseClosed() || res.headersSent) return;
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              error: "personal_pin_upstream_error",
+              message: sanitizeText(String(err?.message || err), 200),
+            }),
+          );
+        };
+
+        const sendUpstreamReadError = () => {
+          finished = true;
+          if (isResponseClosed() || res.headersSent) return;
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "personal_pin_upstream_read_error" }));
+        };
+
+        const runPinnedPrimaryAttempt = async (allowFallbackCapture, targetAuth = pinnedAuth, asFallbackHit = false) => {
+          // Fail closed when pinned credentials are absent so session credentials never leak onto /rc or pinned writes.
+          if (!targetAuth?.accessToken) {
+            if (!asFallbackHit) sendMissingPinnedCreds503();
+            return { done: !asFallbackHit };
+          }
+
+          const captureFn = (code) => {
+            if (canRetry && targetAuth?.accessToken && code === 401) return true;
+            if (allowFallbackCapture && (code === 403 || code === 404)) return true;
+            return false;
+          };
+          const outHeaders = rewritePinnedHeaders(req.headers, targetAuth);
+
+          let result = await dispatchSingleRequest(
+            outHeaders,
+            captureFn,
+            asFallbackHit ? (code) => code < 400 && recordFallbackHit(reqAccount, code) : null,
+          );
+          if (isResponseClosed()) {
+            finished = true;
+            return { done: true };
+          }
+          if (result.kind === "request_error") {
+            if (asFallbackHit) return { done: false, networkError: result };
+            sendUpstreamError502(result.err);
+            return { done: true };
+          }
+          if (result.kind === "upstream_read_error") {
+            if (asFallbackHit) return { done: false, readError: result };
+            sendUpstreamReadError();
+            return { done: true };
+          }
+          if (result.kind === "captured" && result.statusCode === 401) {
+            stats.auth401.detected += 1;
+            stats.auth401.lastAt = new Date().toISOString();
+            stats.auth401.lastPath = sanitizeText(`${method} ${host}${cleanPath}`, 300);
+
+            const freshAuth = await activeAuthStore.recoverFrom401(reqAccount, targetAuth.accessToken);
+            if (isResponseClosed()) {
+              finished = true;
+              return { done: true };
+            }
+            if (!freshAuth?.accessToken) {
+              stats.auth401.failures += 1;
+              logFn(`auth_401 recovery_failed path=${method} ${host}${cleanPath}`);
+              if (asFallbackHit) {
+                return { done: false, capturedError: result };
+              }
+              replayCapturedError(result);
+              return { done: true };
+            }
+
+            const retryCaptureFn = allowFallbackCapture ? (code) => code === 403 || code === 404 : null;
+            const recordRetryOutcome = (code) => {
+              if (code < 400) {
+                stats.auth401.recoveries += 1;
+                logFn(`auth_401 retry_succeeded status=${code} path=${method} ${host}${cleanPath}`);
+                if (asFallbackHit) recordFallbackHit(reqAccount, code);
+              } else if (code === 401) {
+                stats.auth401.failures += 1;
+                logFn(`auth_401 retry_still_401 path=${method} ${host}${cleanPath}`);
+              }
+            };
+            result = await dispatchSingleRequest(
+              rewritePinnedHeaders(req.headers, freshAuth),
+              retryCaptureFn,
+              recordRetryOutcome,
+            );
+            if (isResponseClosed()) {
+              finished = true;
+              return { done: true };
+            }
+            if (result.kind === "request_error") {
+              if (asFallbackHit) return { done: false, networkError: result, freshToken: freshAuth.accessToken };
+              sendUpstreamError502(result.err);
+              return { done: true };
+            }
+            if (result.kind === "upstream_read_error") {
+              if (asFallbackHit) return { done: false, readError: result, freshToken: freshAuth.accessToken };
+              sendUpstreamReadError();
+              return { done: true };
+            }
+            if (result.kind === "piped") {
+              return { done: true, freshToken: freshAuth.accessToken };
+            }
+            if (result.kind === "captured") {
+              return { done: false, capturedError: result, freshToken: freshAuth.accessToken };
+            }
+          }
+          if (result.kind === "captured") {
+            return { done: false, capturedError: result };
+          }
+          return { done: true };
+        };
+
+        const seenTokens = new Set();
+        let firstErrorResponse = null;
+        let fallbackAttemptRecorded = false;
+
+        const recordFallbackAttempt = () => {
+          if (fallbackAttemptRecorded) return;
+          fallbackAttemptRecorded = true;
+          stats.artifactReadFallback.attempts += 1;
+        };
+
+        const recordFallbackHit = (accountName, statusCode) => {
+          stats.artifactReadFallback.hits += 1;
+          stats.artifactReadFallback.lastAccount = sanitizeText(accountName, 64);
+          stats.artifactReadFallback.lastPath = sanitizeText(`${method} ${host}${cleanPath}`, 300);
+          logFn(
+            `artifact_read_fallback hit account=${accountName} status=${statusCode} path=${method} ${host}${cleanPath}`,
+          );
+        };
+
+        if (!readFallbackEligible) {
+          if (!shouldPinPrimaryAuth) {
+            const passRes = await dispatchSingleRequest({ ...req.headers }, null);
+            if (passRes.kind === "request_error") sendUpstreamError502(passRes.err);
+            else if (passRes.kind === "upstream_read_error") sendUpstreamReadError();
+            return;
+          }
+          if (!pinnedAuth?.accessToken) {
+            sendMissingPinnedCreds503();
+            return;
+          }
+          await runPinnedPrimaryAttempt(false, pinnedAuth, false);
+          return;
+        }
+
+        const fallbackCaptureFn = (code) => code === 401 || code === 403 || code === 404;
+
+        const tryFallbackCandidate = async (
+          accountLabel,
+          outHeaders,
+          acctStore = null,
+          usedToken = "",
+          isPrimary = false,
+        ) => {
+          if (!isPrimary) recordFallbackAttempt();
+          const recordBeforePipe = (code) => {
+            if (!isPrimary && code < 400) {
+              recordFallbackHit(accountLabel, code);
+            }
+          };
+          let candRes = await dispatchSingleRequest(outHeaders, fallbackCaptureFn, recordBeforePipe);
+          if (isResponseClosed()) {
+            finished = true;
+            return true;
+          }
+          if (candRes.kind === "captured" && candRes.statusCode === 401 && acctStore && usedToken) {
+            const freshAcctAuth = await acctStore.recoverFrom401(accountLabel, usedToken);
+            if (isResponseClosed()) {
+              finished = true;
+              return true;
+            }
+            if (freshAcctAuth?.accessToken && !seenTokens.has(freshAcctAuth.accessToken)) {
+              seenTokens.add(freshAcctAuth.accessToken);
+              candRes = await dispatchSingleRequest(
+                rewritePinnedHeaders(req.headers, freshAcctAuth),
+                fallbackCaptureFn,
+                recordBeforePipe,
+              );
+              if (isResponseClosed()) {
+                finished = true;
+                return true;
+              }
+            }
+          }
+          if (candRes.kind === "piped") {
+            return true;
+          }
+          if (candRes.kind === "captured") {
+            if (!firstErrorResponse) firstErrorResponse = candRes;
+            return false;
+          }
+          if (candRes.kind === "request_error" || candRes.kind === "upstream_read_error") {
+            if (!firstErrorResponse) {
+              if (candRes.kind === "request_error") sendUpstreamError502(candRes.err);
+              else sendUpstreamReadError();
+              return true;
+            }
+          }
+          return false;
+        };
+
+        const incomingToken = extractBearerToken(req.headers);
+        const sessionKey = incomingToken || getHeaderValue(req.headers, "x-api-key").trim();
+
+        if (reqMode === "all-to-all") {
+          // Candidate 1: active session's original headers unmodified
+          if (sessionKey && !seenTokens.has(sessionKey)) {
+            seenTokens.add(sessionKey);
+            if (await tryFallbackCandidate("session", { ...req.headers }, null, "", true)) return;
+          }
+          // Candidate 2: configured pinned account (with 401 recovery)
+          const cfgPinnedAuth = await activeAuthStore.getPinnedAuth(reqAccount);
+          if (isResponseClosed()) {
+            finished = true;
+            return;
+          }
+          if (cfgPinnedAuth?.accessToken && !seenTokens.has(cfgPinnedAuth.accessToken)) {
+            seenTokens.add(cfgPinnedAuth.accessToken);
+            recordFallbackAttempt();
+            const pinRes = await runPinnedPrimaryAttempt(true, cfgPinnedAuth, true);
+            if (pinRes.freshToken) seenTokens.add(pinRes.freshToken);
+            if (pinRes.done) return;
+            if (!firstErrorResponse && pinRes.capturedError) firstErrorResponse = pinRes.capturedError;
+          }
+        } else {
+          // all-to-one Candidate 1: configured pinned account (with 401 recovery)
+          if (pinnedAuth?.accessToken) {
+            seenTokens.add(pinnedAuth.accessToken);
+            const primary = await runPinnedPrimaryAttempt(true, pinnedAuth, false);
+            if (primary.freshToken) seenTokens.add(primary.freshToken);
+            if (primary.done) return;
+            firstErrorResponse = primary.capturedError || null;
+          }
+          // all-to-one Candidate 2: active session's original headers unmodified
+          if (sessionKey && !seenTokens.has(sessionKey)) {
+            seenTokens.add(sessionKey);
+            if (await tryFallbackCandidate("session", { ...req.headers })) return;
+          }
+        }
+
+        // Candidate 3+: remaining discovered logged-in Claude accounts
+        const discovered = discoverAccountsFn(deps.accountsBaseDir, reqAccount) || [];
+        for (const entry of discovered) {
+          const acctName = typeof entry === "string" ? entry : entry?.account;
+          if (!acctName || acctName === reqAccount || !isValidAccountName(acctName)) continue;
+          const acctStore = getAuthStore(acctName, entry?.credsPath, entry?.claudeJsonPath);
+          const acctAuth = await acctStore.getPinnedAuth(acctName);
+          if (isResponseClosed()) {
+            finished = true;
+            return;
+          }
+          if (!acctAuth?.accessToken || seenTokens.has(acctAuth.accessToken)) continue;
+          seenTokens.add(acctAuth.accessToken);
+          if (
+            await tryFallbackCandidate(
+              acctName,
+              rewritePinnedHeaders(req.headers, acctAuth),
+              acctStore,
+              acctAuth.accessToken,
+            )
+          ) {
+            return;
+          }
+        }
+
+        if (firstErrorResponse) {
+          replayCapturedError(firstErrorResponse);
+          return;
+        }
+
+        sendMissingPinnedCreds503();
+      } catch (err) {
+        logFn(`mitm_request_unhandled_error err=${String(err?.message || err)}`);
+        if (!res.destroyed && !res.headersSent) {
+          res.writeHead(502, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ error: "personal_pin_internal_error" }));
+        } else if (!res.destroyed) {
+          res.destroy();
+        }
+      }
+    },
+  );
+  mitmHttpsServer.keepAliveTimeout = 30_000;
+  mitmHttpsServer.headersTimeout = 35_000;
+  mitmHttpsServer.requestTimeout = 0;
+  mitmHttpsServer.httpAllowHalfOpen = true;
+
+  mitmHttpsServer.on("secureConnection", (tlsSock) => {
+    trackSocket(tlsSock);
+    tlsSock.on("error", () => {});
+    const parent = tlsSock._parent;
+    if (parent && tunnelTargets.has(parent)) {
+      tlsSock._connectTargetHost = tunnelTargets.get(parent);
+    }
+    tlsSock.once("close", () => {
+      if (parent && !parent.destroyed) parent.destroy();
+    });
+  });
+
+  mitmHttpsServer.on("upgrade", async (req, clientTlsSock, head) => {
+    trackSocket(clientTlsSock);
+    clientTlsSock.on("error", () => {});
+
+    const abortUpgrade = (statusLine, body = "") => {
+      if (!clientTlsSock.destroyed) {
+        try {
+          clientTlsSock.write(
+            `${statusLine}\r\nConnection: close\r\n${body ? `Content-Type: application/json\r\nContent-Length: ${Buffer.byteLength(body)}\r\n` : ""}\r\n${body}`,
+          );
+        } catch {}
+        clientTlsSock.destroy();
+      }
+    };
+
+    try {
+      const parsedHost = parseHostPort(req.headers.host, 443);
+      if (!parsedHost || !INTERCEPT_HOSTS.has(parsedHost.host) || parsedHost.port !== 443) {
+        abortUpgrade(parsedHost ? "HTTP/1.1 421 Misdirected Request" : "HTTP/1.1 400 Bad Request");
+        return;
+      }
+      const host = parsedHost.host;
+      const tunnelHost = req.socket?._connectTargetHost || clientTlsSock._connectTargetHost || "";
+      const sniHost =
+        typeof clientTlsSock.servername === "string" ? clientTlsSock.servername.toLowerCase() : "";
+      if ((tunnelHost && host !== tunnelHost) || (sniHost && host !== sniHost)) {
+        abortUpgrade("HTTP/1.1 421 Misdirected Request");
+        return;
+      }
+
+      const method = (req.method || "GET").toUpperCase();
+      const path = req.url || "/";
+      const cleanPath = canonicalizeRequestPath(path);
+      if (!cleanPath || hasPathTraversalSegments(path)) {
+        abortUpgrade("HTTP/1.1 400 Bad Request");
+        return;
+      }
+
+      const reqMode = liveCfg.artifactMode;
+      const reqAccount = liveCfg.account;
+      const rawKind = classifyRoute(host, method, path, liveCfg);
+      const kind =
+        (rawKind === "rc" || rawKind === "artifacts" || rawKind === "artifacts_read") &&
+        isJwtBearer(getHeaderValue(req.headers, "authorization"))
+          ? "rc_worker"
+          : rawKind;
+      stats.counts[kind] = (stats.counts[kind] || 0) + 1;
+
+      let outHeaders = { ...req.headers };
+      const shouldPinUpgrade =
+        kind === "rc" ||
+        ((kind === "artifacts" || kind === "artifacts_read") && reqMode !== "all-to-all" && reqMode !== "off");
+      if (shouldPinUpgrade) {
+        const pinnedAuth = await getAuthStore(reqAccount).getPinnedAuth(reqAccount);
+        if (clientTlsSock.destroyed) return;
+        if (!pinnedAuth?.accessToken) {
+          abortUpgrade(
+            "HTTP/1.1 503 Service Unavailable",
+            JSON.stringify({
+              error: "personal_pin_missing_pinned_credentials",
+              account: reqAccount,
+            }),
+          );
+          return;
+        }
+        outHeaders = rewritePinnedHeaders(req.headers, pinnedAuth);
+        stats.lastPinnedAt = new Date().toISOString();
+        stats.lastPinnedPath = sanitizeText(`UPGRADE ${host}${cleanPath}`, 300);
+      }
+
+      const useDirect =
+        stats.upstreamDirect &&
+        (kind === "rc" || kind === "rc_worker" || kind === "artifacts" || kind === "artifacts_read");
+      const target = resolveUpstreamTarget(host, 443, upstreamHostMap);
+
+      let upstreamTlsSock;
+      try {
+        upstreamTlsSock = await connectUpstreamTlsSocket(
+          {
+            tcpHost: target.host,
+            tcpPort: target.port,
+            viaProxy: !useDirect && Boolean(upstreamProxyPort) && !upstreamHostMap,
+            upstreamProxyPort,
+            allowDirectFallback: liveCfg.upstreamDirect !== false,
+          },
+          target.servername,
+          caList,
+        );
+      } catch {
+        abortUpgrade("HTTP/1.1 502 Bad Gateway");
+        return;
+      }
+
+      if (clientTlsSock.destroyed) {
+        upstreamTlsSock.destroy();
+        return;
+      }
+
+      trackSocket(upstreamTlsSock);
+      clientTlsSock.setNoDelay(true);
+      clientTlsSock.setTimeout(0);
+      upstreamTlsSock.setNoDelay(true);
+      upstreamTlsSock.setTimeout(0);
+
+      const tearDown = () => {
+        if (!upstreamTlsSock.destroyed) upstreamTlsSock.destroy();
+        if (!clientTlsSock.destroyed) clientTlsSock.destroy();
+      };
+      clientTlsSock.on("close", tearDown);
+      clientTlsSock.on("error", tearDown);
+      upstreamTlsSock.on("close", tearDown);
+      upstreamTlsSock.on("error", tearDown);
+
+      upstreamTlsSock.write(serializeUpgradeHead(method, path, outHeaders));
+      if (head && head.length > 0) upstreamTlsSock.write(head);
+      upstreamTlsSock.pipe(clientTlsSock);
+      clientTlsSock.pipe(upstreamTlsSock);
+    } catch (err) {
+      logFn(`mitm_upgrade_unhandled_error err=${String(err?.message || err)}`);
+      abortUpgrade("HTTP/1.1 502 Bad Gateway");
+    }
+  });
+
+  const proxyServer = http.createServer(async (req, res) => {
+    try {
+      const cleanUrl = String(req.url || "/").split("?")[0];
+      if (cleanUrl === "/__personal_pin_health" || cleanUrl === "/__personal_pin_config") {
+        const portNow = actualPort();
+        if (!isAllowedLocalControlHost(req.headers.host, portNow)) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "forbidden_host" }));
+          return;
+        }
+        if (!isAllowedLocalControlOrigin(req, portNow)) {
+          res.writeHead(403, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "forbidden_origin" }));
+          return;
+        }
+        const auth = verifyControlAuth(req, controlToken);
+        if (!auth.ok) {
+          res.writeHead(401, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ ok: false, error: "unauthorized" }));
+          return;
+        }
+
+        const respHeaders = {
+          "Content-Type": "application/json",
+          ...(auth.serverProof ? { "x-personal-pin-server-proof": auth.serverProof } : {}),
+        };
+
+        if (req.method === "GET" && cleanUrl === "/__personal_pin_health") {
+          res.writeHead(200, respHeaders);
+          res.end(JSON.stringify(buildHealthSnapshot()));
+          return;
+        }
+
+        if (req.method === "POST" && cleanUrl === "/__personal_pin_config") {
+          const ct = getHeaderValue(req.headers, "content-type").trim().toLowerCase();
+          if (!ct || !ct.startsWith("application/json")) {
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "invalid_content_type" }));
+            return;
+          }
+
+          const bodyPlan = await readBoundedBody(req, MAX_CONTROL_BODY_BYTES, res);
+          if (!bodyPlan.ok || !bodyPlan.buffered) {
+            if (!res.destroyed && !res.headersSent) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_request_body" }));
+            }
+            return;
+          }
+          let parsed;
+          try {
+            parsed = JSON.parse(bodyPlan.body.toString("utf8") || "{}");
+          } catch {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "invalid_json" }));
+            return;
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            res.writeHead(400, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ ok: false, error: "invalid_payload" }));
+            return;
+          }
+
+          const nextCfg = { ...liveCfg };
+          let modeExplicit = liveCfg.artifactModeExplicit;
+          let accountExplicit = liveCfg.accountExplicit;
+          let emailExplicit = liveCfg.emailExplicit;
+
+          if (parsed.artifactMode !== undefined) {
+            const normalized = normalizeArtifactMode(String(parsed.artifactMode));
+            if (!normalized) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(
+                JSON.stringify({
+                  ok: false,
+                  error: "invalid_artifact_mode",
+                  validModes: ARTIFACT_MODES,
+                }),
+              );
+              return;
+            }
+            nextCfg.artifactMode = normalized;
+            modeExplicit = true;
+          }
+          if (parsed.account !== undefined) {
+            const candidateAcct = typeof parsed.account === "string" ? parsed.account.trim() : "";
+            if (!isValidAccountName(candidateAcct)) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_account" }));
+              return;
+            }
+            nextCfg.account = candidateAcct;
+            accountExplicit = true;
+          }
+          if (parsed.email !== undefined) {
+            if (typeof parsed.email !== "string" || parsed.email.trim().length > 254) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_email" }));
+              return;
+            }
+            nextCfg.email = sanitizeText(parsed.email.trim(), 254);
+            emailExplicit = true;
+          }
+          if (parsed.pinRc !== undefined) {
+            if (typeof parsed.pinRc !== "boolean") {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_pin_rc" }));
+              return;
+            }
+            nextCfg.pinRc = parsed.pinRc;
+          }
+          if (parsed.upstreamDirect !== undefined) {
+            if (typeof parsed.upstreamDirect !== "boolean") {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_upstream_direct" }));
+              return;
+            }
+            nextCfg.upstreamDirect = parsed.upstreamDirect;
+          }
+
+          if (configFile) {
+            savePersistedConfig(nextCfg, configFile);
+          }
+
+          liveCfg.artifactMode = nextCfg.artifactMode;
+          liveCfg.account = nextCfg.account;
+          liveCfg.email = nextCfg.email;
+          liveCfg.pinRc = nextCfg.pinRc;
+          liveCfg.upstreamDirect = nextCfg.upstreamDirect;
+          liveCfg.artifactModeExplicit = modeExplicit;
+          liveCfg.accountExplicit = accountExplicit;
+          liveCfg.emailExplicit = emailExplicit;
+
+          syncDerivedCfg();
+          getAuthStore(liveCfg.account);
+          logFn(`config_updated artifactMode=${liveCfg.artifactMode} account=${liveCfg.account}`);
+
+          res.writeHead(200, respHeaders);
+          res.end(JSON.stringify(buildHealthSnapshot()));
+          return;
+        }
+      }
+      res.writeHead(400, { "Content-Type": "text/plain" });
+      res.end("personal-pin CONNECT proxy\n");
+    } catch (err) {
+      logFn(`control_request_error err=${String(err?.message || err)}`);
+      if (!res.destroyed && !res.headersSent) {
+        res.writeHead(500, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: false, error: "internal_error" }));
+      }
+    }
+  });
+  proxyServer.keepAliveTimeout = 10_000;
+  proxyServer.on("connection", trackSocket);
+
+  proxyServer.on("connect", (req, clientSocket, head) => {
+    trackSocket(clientSocket);
+    let clientClosed = false;
+    clientSocket.once("close", () => {
+      clientClosed = true;
+    });
+    clientSocket.on("error", () => {});
+
+    const parsed = parseHostPort(req.url, 443);
+    if (!parsed) {
+      try {
+        clientSocket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      } catch {}
+      clientSocket.destroy();
+      return;
+    }
+
+    const targetHost = parsed.host;
+    const targetPort = parsed.port;
+
+    if (INTERCEPT_HOSTS.has(targetHost) && targetPort === 443) {
+      tunnelTargets.set(clientSocket, targetHost);
+      clientSocket.allowHalfOpen = true;
+      clientSocket.setKeepAlive(true, 30_000);
+      clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+      if (head && head.length > 0) clientSocket.unshift(head);
+      mitmHttpsServer.emit("connection", clientSocket);
+      return;
+    }
+
+    const target = resolveUpstreamTarget(targetHost, targetPort, upstreamHostMap);
+    const explicitlyAllowed = target.mapped || allowConnectHosts.has(targetHost);
+    if (!explicitlyAllowed && isBlockedConnectTarget(targetHost)) {
+      try {
+        clientSocket.write("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
+      } catch {}
+      clientSocket.destroy();
+      return;
+    }
+
+    const tunnelPromise =
+      !upstreamProxyPort || upstreamHostMap
+        ? connectDirectTcp(target.host, target.port, { verifyPublicIp: !explicitlyAllowed })
+        : (explicitlyAllowed ? Promise.resolve() : resolveSafeExternalAddress(targetHost)).then(() =>
+            connectUpstreamTunnel(target.host, target.port, upstreamProxyPort, {
+              allowDirectFallback: liveCfg.upstreamDirect !== false,
+              verifyPublicIp: !explicitlyAllowed,
+            }),
+          );
+
+    tunnelPromise
+      .then(({ socket: upstreamSocket }) => {
+        if (clientClosed || clientSocket.destroyed) {
+          upstreamSocket.destroy();
+          return;
+        }
+        trackSocket(upstreamSocket);
+        const destroyBoth = () => {
+          if (!upstreamSocket.destroyed) upstreamSocket.destroy();
+          if (!clientSocket.destroyed) clientSocket.destroy();
+        };
+        clientSocket.once("close", destroyBoth);
+        clientSocket.on("error", destroyBoth);
+        upstreamSocket.once("close", destroyBoth);
+        upstreamSocket.on("error", destroyBoth);
+
+        clientSocket.write("HTTP/1.1 200 Connection Established\r\n\r\n");
+        if (head && head.length > 0) upstreamSocket.write(head);
+        upstreamSocket.pipe(clientSocket);
+        clientSocket.pipe(upstreamSocket);
+      })
+      .catch((err) => {
+        if (!clientSocket.destroyed) {
+          const status =
+            err?.message === "blocked_connect_target"
+              ? "HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n"
+              : "HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\n\r\n";
+          try {
+            clientSocket.write(status);
+          } catch {}
+          clientSocket.destroy();
+        }
+      });
+  });
+
+  function actualPort() {
+    const addr = proxyServer.address();
+    return addr && typeof addr === "object" ? addr.port : cfg.port;
+  }
+
+  await new Promise((resolveListen, rejectListen) => {
+    proxyServer.once("error", rejectListen);
+    proxyServer.listen(cfg.port, "127.0.0.1", () => {
+      proxyServer.removeListener("error", rejectListen);
+      resolveListen();
+    });
+  });
+
+  async function close() {
+    for (const sock of activeSockets) {
+      if (!sock.destroyed) sock.destroy();
+    }
+    directUpstreamAgent.destroy();
+    proxiedUpstreamAgent.destroy();
+    mitmHttpsServer.closeAllConnections?.();
+    proxyServer.closeAllConnections?.();
+    await Promise.all([
+      mitmHttpsServer.listening ? new Promise((resolveClose) => mitmHttpsServer.close(() => resolveClose())) : Promise.resolve(),
+      proxyServer.listening ? new Promise((resolveClose) => proxyServer.close(() => resolveClose())) : Promise.resolve(),
+    ]);
+  }
+
+  return {
+    proxyServer,
+    mitmHttpsServer,
+    controlToken,
+    get authStore() {
+      return getAuthStore(liveCfg.account);
+    },
+    getAuthStore,
+    liveCfg,
+    stats,
+    get port() {
+      return actualPort();
+    },
+    close,
+    healthSnapshot: buildHealthSnapshot,
+  };
+}
+
+function mergeSavedConfig(cfg, configFile = CONFIG_FILE) {
+  const saved = loadPersistedConfig(configFile);
+  const merged = { ...cfg };
+  if (!merged.artifactModeExplicit && saved.artifactMode) {
+    merged.artifactMode = saved.artifactMode;
+  }
+  if (!merged.accountExplicit && saved.account) {
+    merged.account = saved.account;
+  }
+  if (!merged.emailExplicit && saved.email !== undefined) {
+    merged.email = saved.email;
+  }
+  merged.artifactMode = resolveEffectiveArtifactMode(merged);
+  merged.pinArtifacts = merged.artifactMode !== "off";
+  merged.artifactReadFallback = merged.artifactMode === "all-to-one" || merged.artifactMode === "all-to-all";
+  return merged;
+}
+
+function readControlTokenFile(tokenFile = TOKEN_FILE) {
+  try {
+    const st = lstatSync(tokenFile);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const parsed = JSON.parse(readFileSync(tokenFile, "utf8"));
+    if (!parsed || typeof parsed.token !== "string" || !parsed.token) return null;
+    return {
+      token: parsed.token,
+      pid: Number(parsed.pid),
+      port: Number(parsed.port),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function readPidFile(pidFile = PID_FILE) {
+  try {
+    const st = lstatSync(pidFile);
+    if (st.isSymbolicLink() || !st.isFile()) return null;
+    const raw = readFileSync(pidFile, "utf8").trim();
+    if (!/^\d+$/.test(raw)) return null;
+    const pid = Number(raw);
+    return Number.isInteger(pid) && pid > 1 ? pid : null;
+  } catch {
+    return null;
+  }
+}
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function isPinDaemonProcess(pid) {
+  if (!Number.isInteger(pid) || pid <= 1) return false;
+  const selfName = basename(fileURLToPath(import.meta.url));
+  if (process.platform === "linux") {
+    try {
+      const cmdline = readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0");
+      return cmdline.some((arg) => arg === selfName || arg.endsWith(`/${selfName}`) || arg.endsWith(`\\${selfName}`));
+    } catch {
+      return false;
+    }
+  }
+  try {
+    const res = spawnSync("ps", ["-p", String(pid), "-o", "command="], { encoding: "utf8", timeout: 2000 });
+    if (res.error || res.status !== 0) return false;
+    return String(res.stdout || "").includes(selfName);
+  } catch {
+    return false;
+  }
+}
+
+async function acquireLockFile(lockFile = LOCK_FILE, timeoutMs = 8000) {
+  assertNotSymlink(dirname(lockFile), "state dir");
+  mkdirSync(dirname(lockFile), { recursive: true, mode: 0o700 });
+  const deadline = Date.now() + timeoutMs;
+
+  while (true) {
+    try {
+      assertNotSymlink(lockFile, "lock file");
+      const fd = openSync(lockFile, fsConstants.O_CREAT | fsConstants.O_EXCL | fsConstants.O_WRONLY, 0o600);
+      try {
+        writeFileSync(fd, JSON.stringify({ pid: process.pid, createdAt: Date.now() }) + "\n");
+      } finally {
+        closeSync(fd);
+      }
+      return () => {
+        try {
+          const cur = JSON.parse(readFileSync(lockFile, "utf8"));
+          if (cur?.pid === process.pid) unlinkSync(lockFile);
+        } catch {}
+      };
+    } catch (err) {
+      if (err?.code !== "EEXIST") throw err;
+      let stale = false;
+      try {
+        const st = lstatSync(lockFile);
+        if (st.isSymbolicLink()) {
+          stale = true;
+        } else {
+          const info = JSON.parse(readFileSync(lockFile, "utf8"));
+          const holderPid = Number(info?.pid);
+          const age = Date.now() - Number(info?.createdAt || 0);
+          if (!Number.isInteger(holderPid) || holderPid <= 1 || !isPidAlive(holderPid) || age > 15_000) {
+            stale = true;
+          }
+        }
+      } catch {
+        stale = true;
+      }
+      if (stale) {
+        try {
+          unlinkSync(lockFile);
+        } catch {}
+        continue;
+      }
+      if (Date.now() >= deadline) {
+        throw new Error(`Timed out waiting for daemon startup lock (${sanitizeText(lockFile, 120)})`);
+      }
+      await new Promise((r) => setTimeout(r, 50));
+    }
+  }
+}
+
+function cleanupDaemonFiles(pidFile = PID_FILE, tokenFile = TOKEN_FILE) {
+  try {
+    if (readPidFile(pidFile) === process.pid) unlinkSync(pidFile);
+  } catch {}
+  try {
+    const t = readControlTokenFile(tokenFile);
+    if (t && t.pid === process.pid) unlinkSync(tokenFile);
+  } catch {}
+}
+
+async function runServer(cfg) {
+  assertNotSymlink(STATE_DIR, "state dir");
+  mkdirSync(STATE_DIR, { recursive: true, mode: 0o700 });
+  chmodSync(STATE_DIR, 0o700);
+
+  const controlToken = randomBytes(32).toString("hex");
+  const server = await createPinServer(cfg, { controlToken });
+
+  writeFileAtomic(PID_FILE, `${process.pid}\n`, 0o600);
+  writeFileAtomic(
+    TOKEN_FILE,
+    JSON.stringify({ token: controlToken, pid: process.pid, port: server.port, startedAt: new Date().toISOString() }) + "\n",
+    0o600,
+  );
+
+  appendLog(
+    `daemon_started pid=${process.pid} port=${server.port} account=${server.liveCfg.account} artifactMode=${server.liveCfg.artifactMode} upstreamDirect=${server.liveCfg.upstreamDirect !== false}`,
+  );
+
+  let shuttingDown = false;
+  const shutdown = (sig) => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    appendLog(`daemon_stopping signal=${sig} pid=${process.pid}`);
+    cleanupDaemonFiles();
+    server.close().finally(() => process.exit(0));
+    setTimeout(() => process.exit(0), 1500).unref();
+  };
+  process.once("SIGTERM", () => shutdown("SIGTERM"));
+  process.once("SIGINT", () => shutdown("SIGINT"));
+  process.once("exit", () => cleanupDaemonFiles());
+}
+
+/** Probe daemon health on 127.0.0.1:<port> with cryptographic challenge-response ownership verification. */
+export async function probeDaemonHealth(port, controlToken = "", timeoutMs = 400) {
+  return new Promise((resolve) => {
+    const nonce = randomBytes(16).toString("hex");
+    const headers = {
+      Host: `127.0.0.1:${port}`,
+      Connection: "close",
+    };
+    if (controlToken) {
+      headers["x-personal-pin-nonce"] = nonce;
+      headers["x-personal-pin-client-proof"] = createHmac("sha256", controlToken)
+        .update(`client:${nonce}`)
+        .digest("hex");
+    }
+
+    const req = http.get(
+      { hostname: "127.0.0.1", port, path: "/__personal_pin_health", headers, timeout: timeoutMs },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on("data", (c) => {
+          total += c.length;
+          if (total <= 128 * 1024) chunks.push(c);
+        });
+        res.on("end", () => {
+          if (!controlToken) {
+            resolve({ status: "unverified", reason: "missing_control_token" });
+            return;
+          }
+          const receivedProof = getHeaderValue(res.headers, "x-personal-pin-server-proof").trim();
+          const expectedProof = createHmac("sha256", controlToken).update(`server:${nonce}`).digest("hex");
+          if (res.statusCode !== 200 || !receivedProof || !constantTimeStringEqual(receivedProof, expectedProof)) {
+            resolve({ status: "unverified", reason: `invalid_server_proof_http_${res.statusCode}` });
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            if (!parsed || parsed.ok !== true) {
+              resolve({ status: "unverified", reason: "invalid_health_payload" });
+              return;
+            }
+            resolve({ status: "ok", health: parsed });
+          } catch {
+            resolve({ status: "unverified", reason: "invalid_health_json" });
+          }
+        });
+      },
+    );
+    req.on("error", (err) => {
+      if (err?.code === "ECONNREFUSED" || err?.code === "ENOTFOUND" || err?.code === "EHOSTUNREACH") {
+        resolve({ status: "offline" });
+      } else {
+        resolve({ status: "unverified", reason: sanitizeText(err?.code || err?.message || "probe_error", 64) });
+      }
+    });
+    req.on("timeout", () => {
+      req.destroy();
+      resolve({ status: "unverified", reason: "probe_timeout" });
+    });
+  });
+}
+
+/** Query verified daemon health snapshot (returns null if offline or unverified). */
+export async function queryHealth(port, controlToken = null, timeoutMs = 400, tokenFile = TOKEN_FILE) {
+  const token = controlToken ?? readControlTokenFile(tokenFile)?.token ?? "";
+  const probe = await probeDaemonHealth(port, token, timeoutMs);
+  return probe.status === "ok" ? probe.health : null;
+}
+
+/** Send an authenticated config update to a verified running daemon. */
+export function postConfigUpdate(port, payload, controlToken = null, timeoutMs = 1500, tokenFile = TOKEN_FILE) {
+  const token = controlToken ?? readControlTokenFile(tokenFile)?.token ?? "";
+  if (!token) return Promise.resolve({ statusCode: 401, ok: false, error: "missing_control_token" });
+  return new Promise((resolve) => {
+    const body = JSON.stringify(payload);
+    const req = http.request(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/__personal_pin_config",
+        method: "POST",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Authorization: `Bearer ${token}`,
+          "Content-Type": "application/json",
+          "Content-Length": Buffer.byteLength(body),
+          Connection: "close",
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        res.on("data", (c) => chunks.push(c));
+        res.on("end", () => {
+          try {
+            const data = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            resolve({ statusCode: res.statusCode, ...data });
+          } catch {
+            resolve({ statusCode: res.statusCode, ok: false, error: "invalid_response" });
+          }
+        });
+      },
+    );
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+    req.end(body);
+  });
+}
+
+async function waitForDaemonExit(pid, port, controlToken, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const alive = pid ? isPidAlive(pid) : false;
+    const probe = await probeDaemonHealth(port, controlToken, 200);
+    if (!alive && probe.status === "offline") return true;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return false;
+}
+
+/** Ensure the pin daemon is running and matches requested config, safely verifying ownership. */
+export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
+  const stateDir = opts.stateDir || STATE_DIR;
+  const pidFile = opts.pidFile || PID_FILE;
+  const tokenFile = opts.tokenFile || TOKEN_FILE;
+  const lockFile = opts.lockFile || LOCK_FILE;
+  const configFile = opts.configFile || CONFIG_FILE;
+  const isProcessFn = opts.isProcessFn || isPinDaemonProcess;
+  const killFn = opts.killFn || ((pid, sig) => process.kill(pid, sig));
+
+  if (!Number.isInteger(cfg.port) || cfg.port < 1 || cfg.port > 65535) {
+    throw new Error(`Invalid daemon port "${cfg.port}". Expected integer 1..65535.`);
+  }
+
+  assertNotSymlink(stateDir, "state dir");
+  mkdirSync(stateDir, { recursive: true, mode: 0o700 });
+  chmodSync(stateDir, 0o700);
+
+  const releaseLock = await acquireLockFile(lockFile);
+  try {
+    const effectiveCfg = mergeSavedConfig(cfg, configFile);
+    const tokenInfo = readControlTokenFile(tokenFile);
+    const probe = await probeDaemonHealth(effectiveCfg.port, tokenInfo?.token || "", 400);
+
+    if (probe.status === "unverified") {
+      throw new Error(
+        `Port 127.0.0.1:${effectiveCfg.port} is occupied by an unverified listener (${probe.reason}); refusing to attach or terminate it.`,
+      );
+    }
+
+    if (probe.status === "ok" && !forceRestart) {
+      const current = probe.health;
+      const desiredUpstreamPort = effectiveCfg.upstreamProxyPort ?? 0;
+      const currentUpstreamPort = current.upstreamProxyPort ?? current.llmtrimPort ?? 0;
+      if (desiredUpstreamPort !== currentUpstreamPort) {
+        // Transport proxy port requires daemon restart to take effect.
+        forceRestart = true;
+      } else {
+        const patch = {};
+        if (effectiveCfg.artifactModeExplicit && current.artifactMode !== effectiveCfg.artifactMode) {
+          patch.artifactMode = effectiveCfg.artifactMode;
+        }
+        if (effectiveCfg.accountExplicit && current.account !== effectiveCfg.account) {
+          patch.account = effectiveCfg.account;
+        }
+        if (effectiveCfg.emailExplicit && current.email !== effectiveCfg.email) {
+          patch.email = effectiveCfg.email;
+        }
+        if (Boolean(effectiveCfg.pinRc) !== Boolean(current.pinRc)) {
+          patch.pinRc = Boolean(effectiveCfg.pinRc);
+        }
+        if ((effectiveCfg.upstreamDirect !== false) !== Boolean(current.upstreamDirect)) {
+          patch.upstreamDirect = effectiveCfg.upstreamDirect !== false;
+        }
+        if (Object.keys(patch).length > 0) {
+          const updated = await postConfigUpdate(effectiveCfg.port, patch, tokenInfo.token);
+          if (!updated || !updated.ok) {
+            throw new Error(
+              `Failed to apply config update to running daemon: ${sanitizeText(updated?.error || "no_response", 120)}`,
+            );
+          }
+          return updated;
+        }
+        return current;
+      }
+    }
+
+    if (probe.status === "ok" && forceRestart) {
+      const healthPid = Number(probe.health.pid);
+      const filePid = readPidFile(pidFile);
+      if (
+        !Number.isInteger(healthPid) ||
+        healthPid <= 1 ||
+        filePid !== healthPid ||
+        tokenInfo?.pid !== healthPid ||
+        !isProcessFn(healthPid)
+      ) {
+        throw new Error(
+          `Refusing to terminate PID ${String(probe.health.pid)} on 127.0.0.1:${effectiveCfg.port}: PID verification failed.`,
+        );
+      }
+      try {
+        killFn(healthPid, "SIGTERM");
+      } catch (err) {
+        throw new Error(`Failed to stop daemon PID ${healthPid}: ${err?.message || err}`);
+      }
+      const exited = await waitForDaemonExit(healthPid, effectiveCfg.port, tokenInfo.token, 3000);
+      if (!exited) {
+        throw new Error(`Timed out waiting for daemon PID ${healthPid} on 127.0.0.1:${effectiveCfg.port} to exit.`);
+      }
+    }
+
+    const scriptPath = opts.scriptPath || fileURLToPath(import.meta.url);
+    const childEnv = { ...process.env, NODE_NO_WARNINGS: "1" };
+    for (const k of [
+      "HTTP_PROXY",
+      "HTTPS_PROXY",
+      "ALL_PROXY",
+      "http_proxy",
+      "https_proxy",
+      "all_proxy",
+      "NODE_USE_ENV_PROXY",
+    ]) {
+      delete childEnv[k];
+    }
+    const spawnArgs = [
+      "--no-warnings",
+      scriptPath,
+      "serve",
+      "--account",
+      effectiveCfg.account,
+      "--email",
+      effectiveCfg.email,
+      "--port",
+      String(effectiveCfg.port),
+      "--pin-artifacts",
+      effectiveCfg.pinArtifacts ? "1" : "0",
+      "--artifact-read-fallback",
+      effectiveCfg.artifactReadFallback !== false ? "1" : "0",
+      "--pin-rc",
+      effectiveCfg.pinRc ? "1" : "0",
+      "--upstream-direct",
+      effectiveCfg.upstreamDirect !== false ? "1" : "0",
+      "--upstream-proxy-port",
+      String(effectiveCfg.upstreamProxyPort ?? 0),
+    ];
+    if (effectiveCfg.artifactModeExplicit) {
+      spawnArgs.push("--artifact-mode", effectiveCfg.artifactMode);
+    }
+
+    const child = spawn(process.execPath, spawnArgs, {
+      detached: true,
+      stdio: "ignore",
+      env: childEnv,
+    });
+    let childExited = false;
+    child.once("exit", () => {
+      childExited = true;
+    });
+    child.unref();
+
+    for (let i = 0; i < 30; i += 1) {
+      await new Promise((r) => setTimeout(r, 100));
+      const newToken = readControlTokenFile(tokenFile);
+      if (newToken && newToken.port === effectiveCfg.port) {
+        const res = await probeDaemonHealth(effectiveCfg.port, newToken.token, 300);
+        if (res.status === "ok") return res.health;
+      }
+      if (childExited) break;
+    }
+    throw new Error(`personal-pin daemon failed to start on 127.0.0.1:${effectiveCfg.port}`);
+  } finally {
+    releaseLock();
+  }
+}
+
+/** Format health JSON into a sanitized, human-readable English CLI status block. */
+export function formatStatus(health, cfg) {
+  if (!health || !health.ok) {
+    return `[personal-pin] OFFLINE on 127.0.0.1:${cfg.port}`;
+  }
+  const effectiveUpstreamPort =
+    health.upstreamProxyPort !== undefined
+      ? health.upstreamProxyPort
+      : health.llmtrimPort !== undefined
+        ? health.llmtrimPort
+        : 0;
+  const upstreamLabel = !effectiveUpstreamPort
+    ? "direct (no upstream proxy)"
+    : health.upstreamDirect
+      ? `direct (RC/artifacts) + upstream-proxy:${effectiveUpstreamPort} (inference)`
+      : `upstream-proxy:${effectiveUpstreamPort}`;
+  const readFallbackEnabled =
+    typeof health.artifactReadFallbackEnabled === "boolean"
+      ? health.artifactReadFallbackEnabled
+      : typeof health.artifactReadFallback === "boolean"
+        ? health.artifactReadFallback
+        : cfg?.artifactReadFallback !== false;
+  const rf =
+    health.artifactReadFallback && typeof health.artifactReadFallback === "object"
+      ? health.artifactReadFallback
+      : null;
+  const mode =
+    normalizeArtifactMode(health.artifactMode) ||
+    (health.pinArtifacts === false ? "off" : readFallbackEnabled ? "all-to-one" : "one-to-one");
+
+  const safeAccount = sanitizeText(health.account || "default", 64);
+  const safeEmail = sanitizeText(health.email || "", 254);
+  const emailLabel = safeEmail ? ` (${safeEmail})` : "";
+  const safeCaPath = health.caCertPath ? sanitizeText(health.caCertPath, 260) : "";
+
+  const lines = [
+    `[personal-pin] ACTIVE (PID ${health.pid}) on http://127.0.0.1:${health.port} -> ${upstreamLabel}`,
+    `  Pinned account (Artifacts + /rc): ${safeAccount}${emailLabel}`,
+    `  Credentials: ${health.credsExists ? "OK" : "MISSING"} (disk: ${health.tokenExpiresAt || "n/a"} | cache: ${health.cachedTokenExpiresAt || "n/a"} | orgPin: ${health.organizationPinned ? "ON" : "OFF"})`,
+    `  Artifact mode: ${mode} | Pin Artifacts/Docs: ${health.pinArtifacts ? "ON" : "OFF"} | Read Fallback: ${readFallbackEnabled ? "ON" : "OFF"} | Pin Remote Control (/rc): ${health.pinRc ? "ON" : "OFF"}`,
+    `  Counters: inference=${health.counts?.inference ?? 0} | artifacts=${health.counts?.artifacts ?? 0} | artifacts_read=${health.counts?.artifacts_read ?? 0} | rc=${health.counts?.rc ?? 0} | rc_worker=${health.counts?.rc_worker ?? 0} | pass=${health.counts?.pass ?? 0}`,
+  ];
+  if (rf) {
+    const lastSuffix = rf.lastAccount
+      ? ` | last=${sanitizeText(rf.lastAccount, 64)} (${sanitizeText(rf.lastPath, 200)})`
+      : "";
+    lines.push(`  Read Fallback: attempts=${rf.attempts ?? 0} | hits=${rf.hits ?? 0}${lastSuffix}`);
+  }
+  if (health.auth401) {
+    lines.push(
+      `  401 Recovery: detected=${health.auth401.detected ?? 0} | disk=${health.auth401.diskReloads ?? 0} | refresh=${health.auth401.refreshes ?? 0} | ok=${health.auth401.recoveries ?? 0} | failures=${health.auth401.failures ?? 0}`,
+    );
+  }
+  if (health.pool) {
+    lines.push(
+      `  Upstream pool: active=${health.pool.activeSockets} free=${health.pool.freeSockets} queued=${health.pool.queuedRequests} max=${health.pool.maxSockets}`,
+    );
+  }
+  if (safeCaPath) {
+    const caTrusted = Boolean(health.caTrusted);
+    const trustNote =
+      health.caSource === "standalone" && !caTrusted
+        ? ` — NOT trusted via NODE_EXTRA_CA_CERTS; run "personal-pin trust-ca" or export NODE_EXTRA_CA_CERTS="${safeCaPath}"`
+        : caTrusted
+          ? " (trusted in env)"
+          : "";
+    lines.push(`  CA (${sanitizeText(health.caSource || "standalone", 32)}): ${safeCaPath}${trustNote}`);
+  }
+  if (health.lastPinnedPath) {
+    lines.push(`  Last pin: ${sanitizeText(health.lastPinnedPath, 200)} at ${sanitizeText(health.lastPinnedAt, 64)}`);
+  }
+  return lines.join("\n");
+}
+
+function formatModeUsage(currentMode, email, account) {
+  const safeAccount = sanitizeText(account || "default", 64);
+  const safeEmail = sanitizeText(email || "", 254);
+  const emailInfo = safeEmail ? ` (${safeEmail})` : "";
+  return [
+    `[personal-pin] Current artifact mode: ${currentMode} | Configured account: ${safeAccount}${emailInfo}`,
+    "Available modes:",
+    `  1. all-to-one: ${ARTIFACT_MODE_META["all-to-one"].summary} [default]`,
+    `  2. all-to-all: ${ARTIFACT_MODE_META["all-to-all"].summary}`,
+    `  3. one-to-one: ${ARTIFACT_MODE_META["one-to-one"].summary}`,
+    `  4. off: ${ARTIFACT_MODE_META.off.summary}`,
+    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | off | mode <mode> | status | ensure | restart | json | trust-ca | --help]",
+  ].join("\n");
+}
+
+function formatHelp() {
+  return [
+    "personal-pin — Selective local HTTPS proxy that pins Claude Artifacts and Remote Control (/rc) to a chosen account while keeping /v1/messages inference on the active session account.",
+    "",
+    "Commands:",
+    "  personal-pin                     Open interactive artifact mode selector (TTY) or print mode usage",
+    "  personal-pin mode <mode>         Switch artifact routing mode (all-to-one, all-to-all, one-to-one, off)",
+    "  personal-pin <mode>              Shorthand to switch artifact routing mode",
+    "  personal-pin ensure [--json]     Start the proxy daemon if offline, or sync config updates if running",
+    "  personal-pin restart [--json]    Gracefully restart the verified local proxy daemon",
+    "  personal-pin status [--json]     Show daemon status, counters, credentials, and CA trust state",
+    "  personal-pin json                Ensure daemon is running and print health JSON",
+    "  personal-pin trust-ca [--json]   Ensure local CA exists and show Node/OS trust setup instructions",
+    "  personal-pin serve               Run the proxy daemon in the foreground",
+    "  personal-pin help | --help       Show this help message",
+    "",
+    "Options:",
+    "  --account <name>                Pinned account name (default: 'default'; regex: ^[a-z0-9][a-z0-9._-]{0,63}$)",
+    "  --email <email>                 Optional display email label for status output (default: '')",
+    "  --port <1..65535>               Local proxy listen port (default: 43118)",
+    "  --artifact-mode <mode>          all-to-one | all-to-all | one-to-one | off",
+    "  --pin-artifacts <0|1>           Enable/disable artifact pinning (legacy alias for mode)",
+    "  --artifact-read-fallback <0|1>  Enable/disable cross-account fallback on artifact reads",
+    "  --pin-rc <0|1>                  Pin Remote Control (/rc) control-plane routes (default: 1)",
+    "  --upstream-direct <0|1>         Send pinned RC/artifacts directly without upstream proxy (default: 1)",
+    "  --upstream-proxy-port <0..65535> Optional local upstream HTTP CONNECT proxy port (default: 0, disabled)",
+    "  --json                          Output JSON for ensure/restart/status/trust-ca",
+    "",
+    "Environment variables:",
+    "  PERSONAL_PIN_STATE_DIR           Override state directory (default: $XDG_STATE_HOME/personal-pin or ~/.local/state/personal-pin)",
+    "  PERSONAL_PIN_ACCOUNTS_DIR        Override multi-account credentials directory (fallback: CLAUDE_ACCOUNTS_DIR, ~/.claude/accounts)",
+    "  PERSONAL_PIN_UPSTREAM_PROXY_PORT Optional upstream HTTP CONNECT proxy port (fallback: UPSTREAM_PROXY_PORT; default: 0)",
+    "  PERSONAL_PIN_UPSTREAM_CA_CERT    Optional custom CA certificate path",
+    "  PERSONAL_PIN_UPSTREAM_CA_KEY     Optional custom CA private key path",
+    "  NODE_EXTRA_CA_CERTS             Set to the CA certificate path so Node.js/Claude Code trusts the standalone proxy CA",
+  ].join("\n");
+}
+
+function formatTrustCaOutput(ca, caTrusted) {
+  const safePath = sanitizeText(ca.caCertPath, 260);
+  return [
+    `[personal-pin] CA certificate (${ca.source}): ${safePath}`,
+    `  NODE_EXTRA_CA_CERTS / SSL_CERT_FILE trusted in current env: ${caTrusted ? "YES" : "NO"}`,
+    "",
+    "To trust the local proxy CA for Claude Code / Node.js:",
+    `  export NODE_EXTRA_CA_CERTS="${safePath}"`,
+    "",
+    "Optional OS trust store installation:",
+    `  macOS: security add-trusted-cert -d -r trustRoot -k ~/Library/Keychains/login.keychain-db "${safePath}"`,
+    `  Debian/Ubuntu: sudo cp "${safePath}" /usr/local/share/ca-certificates/personal-pin.crt && sudo update-ca-certificates`,
+    `  Arch/Fedora/RHEL: sudo trust anchor "${safePath}"`,
+  ].join("\n");
+}
+
+async function applyModeChoice(mode, cfg, configFile = CONFIG_FILE, tokenFile = TOKEN_FILE) {
+  const effectiveCfg = mergeSavedConfig(cfg, configFile);
+  const nextCfg = {
+    ...effectiveCfg,
+    artifactMode: mode,
+    account: cfg.accountExplicit ? cfg.account : effectiveCfg.account,
+    email: cfg.emailExplicit ? cfg.email : effectiveCfg.email,
+  };
+  const payload = {
+    artifactMode: mode,
+    ...(cfg.accountExplicit ? { account: nextCfg.account } : {}),
+    ...(cfg.emailExplicit ? { email: nextCfg.email } : {}),
+  };
+
+  const tokenInfo = readControlTokenFile(tokenFile);
+  const probe = await probeDaemonHealth(nextCfg.port, tokenInfo?.token || "", 400);
+
+  if (probe.status === "unverified") {
+    process.stderr.write(
+      `[personal-pin] Cannot update running listener on 127.0.0.1:${nextCfg.port}: unverified process (${probe.reason}).\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+
+  if (probe.status === "ok") {
+    const updated = await postConfigUpdate(nextCfg.port, payload, tokenInfo.token);
+    if (!updated || (updated.statusCode !== undefined && updated.statusCode >= 400) || !updated.ok) {
+      process.stderr.write(
+        `[personal-pin] Failed to update running daemon (HTTP ${updated?.statusCode ?? "error"}): ${sanitizeText(updated?.error || "unknown_error", 120)}\n`,
+      );
+      process.exitCode = 1;
+      return;
+    }
+    if (configFile !== CONFIG_FILE) {
+      savePersistedConfig(nextCfg, configFile);
+    }
+    process.stdout.write(
+      `[personal-pin] Artifact mode updated live: ${mode}\n${formatStatus(updated, nextCfg)}\n`,
+    );
+    return;
+  }
+
+  savePersistedConfig(nextCfg, configFile);
+  const emailLabel = nextCfg.email ? ` / ${sanitizeText(nextCfg.email, 254)}` : "";
+  process.stdout.write(
+    `[personal-pin] Artifact mode saved: ${mode} (account: ${sanitizeText(nextCfg.account, 64)}${emailLabel}). Will apply on next daemon start.\n`,
+  );
+}
+
+async function interactiveModeSelector(cfg, configFile = CONFIG_FILE, tokenFile = TOKEN_FILE) {
+  const effectiveCfg = mergeSavedConfig(cfg, configFile);
+  const health = await queryHealth(effectiveCfg.port, null, 400, tokenFile);
+  const currentMode =
+    normalizeArtifactMode(health?.artifactMode) || effectiveCfg.artifactMode || "all-to-one";
+  const currentEmail = sanitizeText(health?.email ?? effectiveCfg.email, 254);
+  const currentAccount = sanitizeText(health?.account || effectiveCfg.account, 64);
+
+  const choices = [
+    {
+      mode: "all-to-one",
+      label: `1. all-to-one: ${ARTIFACT_MODE_META["all-to-one"].summary}${currentEmail ? ` (${currentEmail})` : ""} [default]`,
+    },
+    {
+      mode: "all-to-all",
+      label: `2. all-to-all: ${ARTIFACT_MODE_META["all-to-all"].summary}`,
+    },
+    {
+      mode: "one-to-one",
+      label: `3. one-to-one: ${ARTIFACT_MODE_META["one-to-one"].summary}`,
+    },
+    {
+      mode: "off",
+      label: `4. off: ${ARTIFACT_MODE_META.off.summary}`,
+    },
+  ];
+
+  let selected = Math.max(0, choices.findIndex((c) => c.mode === currentMode));
+  let lastRenderedRows = 0;
+
+  const buildLines = () => {
+    const header = `[personal-pin] Artifact Mode (current: ${currentMode}, account: ${currentAccount})`;
+    const items = choices.map((choice, i) => {
+      const marker = i === selected ? ">" : " ";
+      const activeTag = choice.mode === currentMode ? " *active*" : "";
+      const prefix = i === selected ? "\x1b[36;1m" : "";
+      const suffix = i === selected ? "\x1b[0m" : "";
+      return {
+        plain: ` ${marker} ${choice.label}${activeTag}`,
+        styled: `${prefix} ${marker} ${choice.label}${activeTag}${suffix}`,
+      };
+    });
+    const footer = "  [Arrows / j / k] move | [1-4 / Enter] apply | [q] cancel";
+    return [
+      { plain: header, styled: header },
+      ...items,
+      { plain: footer, styled: footer },
+    ];
+  };
+
+  const render = (redraw) => {
+    const cols = Math.max(20, process.stdout.columns || 80);
+    if (redraw && lastRenderedRows > 0) {
+      process.stdout.write(`\x1b[${lastRenderedRows}A`);
+    }
+    const lines = buildLines();
+    let rowCount = 0;
+    for (const line of lines) {
+      rowCount += Math.max(1, Math.ceil(line.plain.length / cols));
+      process.stdout.write(`\x1b[2K${line.styled}\n`);
+    }
+    lastRenderedRows = rowCount;
+  };
+
+  process.stdout.write("\x1b[?25l");
+  render(false);
+
+  const chosen = await new Promise((resolve) => {
+    const stdin = process.stdin;
+    const prevRaw = stdin.isRaw;
+    if (typeof stdin.setRawMode === "function") stdin.setRawMode(true);
+    stdin.resume();
+
+    const onResize = () => render(true);
+    const onSigint = () => finish(null);
+
+    const finish = (mode) => {
+      stdin.removeListener("data", onData);
+      process.stdout.removeListener("resize", onResize);
+      process.removeListener("SIGINT", onSigint);
+      if (typeof stdin.setRawMode === "function") stdin.setRawMode(Boolean(prevRaw));
+      stdin.pause();
+      process.stdout.write("\x1b[?25h");
+      resolve(mode);
+    };
+
+    const onData = (buf) => {
+      const s = buf.toString("utf8");
+      if (s === "\x03" || s === "\x04" || s === "q" || s === "Q" || s === "\x1b") {
+        finish(null);
+        return;
+      }
+      if (s === "\r" || s === "\n") {
+        finish(choices[selected].mode);
+        return;
+      }
+      if (s === "1" || s === "2" || s === "3" || s === "4") {
+        selected = Number(s) - 1;
+        render(true);
+        finish(choices[selected].mode);
+        return;
+      }
+      if (s === "\x1b[A" || s === "\x1bOA" || s === "k" || s === "K") {
+        selected = (selected + choices.length - 1) % choices.length;
+        render(true);
+        return;
+      }
+      if (s === "\x1b[B" || s === "\x1bOB" || s === "j" || s === "J") {
+        selected = (selected + 1) % choices.length;
+        render(true);
+      }
+    };
+
+    stdin.on("data", onData);
+    process.stdout.on("resize", onResize);
+    process.once("SIGINT", onSigint);
+  });
+
+  if (!chosen) {
+    process.stdout.write("Cancelled.\n");
+    return;
+  }
+  await applyModeChoice(chosen, cfg, configFile, tokenFile);
+}
+
+function isMainEntry() {
+  try {
+    if (!process.argv[1]) return false;
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+}
+
+if (isMainEntry()) {
+  let cfg;
+  try {
+    cfg = parseArgs(process.argv);
+  } catch (err) {
+    process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+    process.exit(1);
+  }
+
+  if (cfg.cmd === "help") {
+    process.stdout.write(`${formatHelp()}\n`);
+  } else if (cfg.cmd === "serve") {
+    try {
+      await runServer(cfg);
+    } catch (err) {
+      appendLog(`daemon_fatal err=${String(err?.stack || err).slice(0, 400)}`);
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "ensure") {
+    try {
+      const health = await ensureRunning(cfg, false);
+      if (cfg.json) {
+        process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${formatStatus(health, mergeSavedConfig(cfg))}\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "restart") {
+    try {
+      const health = await ensureRunning(cfg, true);
+      if (cfg.json) {
+        process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${formatStatus(health, mergeSavedConfig(cfg))}\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "status") {
+    const effective = mergeSavedConfig(cfg);
+    const tokenInfo = readControlTokenFile(TOKEN_FILE);
+    const probe = await probeDaemonHealth(effective.port, tokenInfo?.token || "", 400);
+    if (probe.status === "unverified") {
+      if (cfg.json) {
+        process.stdout.write(`${JSON.stringify({ ok: false, unverified: true, reason: probe.reason, port: effective.port }, null, 2)}\n`);
+      } else {
+        process.stderr.write(
+          `[personal-pin] UNVERIFIED listener on 127.0.0.1:${effective.port} (${probe.reason}).\n`,
+        );
+      }
+      process.exit(1);
+    }
+    const health = probe.status === "ok" ? probe.health : null;
+    if (cfg.json) {
+      process.stdout.write(`${JSON.stringify(health || { ok: false, port: effective.port }, null, 2)}\n`);
+    } else {
+      process.stdout.write(`${formatStatus(health, effective)}\n`);
+    }
+  } else if (cfg.cmd === "json") {
+    try {
+      const health = await ensureRunning(cfg, false);
+      process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "trust-ca") {
+    try {
+      const ca = ensureLocalCa(CERT_DIR, UPSTREAM_CA_CERT, UPSTREAM_CA_KEY);
+      const caTrusted = isCaTrustedInEnv(ca.caCertPath);
+      if (cfg.json) {
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, caCertPath: ca.caCertPath, caSource: ca.source, caTrusted }, null, 2)}\n`,
+        );
+      } else {
+        process.stdout.write(`${formatTrustCaOutput(ca, caTrusted)}\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "set-mode" || ((cfg.cmd === "mode" || cfg.cmd === "modo") && cfg.modeArg)) {
+    const normalized = normalizeArtifactMode(cfg.modeArg);
+    if (!normalized) {
+      process.stderr.write(
+        `[personal-pin] Invalid mode: "${sanitizeText(cfg.modeArg, 64)}". Valid modes: ${ARTIFACT_MODES.join(", ")}.\n`,
+      );
+      process.exit(1);
+    }
+    await applyModeChoice(normalized, cfg);
+  } else if (cfg.cmd === "" || cfg.cmd === "mode" || cfg.cmd === "modo") {
+    if (process.stdin.isTTY && process.stdout.isTTY) {
+      await interactiveModeSelector(cfg);
+    } else {
+      const effective = mergeSavedConfig(cfg);
+      const health = await queryHealth(effective.port);
+      const currentMode = normalizeArtifactMode(health?.artifactMode) || effective.artifactMode;
+      process.stdout.write(
+        `${formatModeUsage(currentMode, health?.email ?? effective.email, health?.account || effective.account)}\n`,
+      );
+    }
+  } else {
+    const effective = mergeSavedConfig(cfg);
+    process.stderr.write(
+      `[personal-pin] Unknown command: ${sanitizeText(cfg.cmd, 64)}\n${formatModeUsage(effective.artifactMode, effective.email, effective.account)}\n`,
+    );
+    process.exit(1);
+  }
+}

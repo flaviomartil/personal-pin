@@ -1,0 +1,74 @@
+{
+  "name": "personal-pin",
+  "version": "0.2.0",
+  "license": "MIT",
+  "description": "Pins Artifacts (/artifacts, Claude_Docs) and Remote Control (/rc, rc) to a configured Claude account while keeping inference (/v1/messages) on the active session account.",
+  "author": {
+    "name": "Flavio Martil"
+  },
+  "repository": "https://github.com/flaviomartil/personal-pin",
+  "keywords": [
+    "claude-code",
+    "artifacts",
+    "remote-control",
+    "proxy",
+    "multi-account"
+  ],
+  "network": {
+    "hosts": [
+      "api.anthropic.com",
+      "mcp-proxy.anthropic.com",
+      "platform.claude.com"
+    ]
+  },
+  "userConfig": {
+    "targetAccount": {
+      "type": "string",
+      "title": "Pinned Account Name",
+      "description": "Account name under CLAUDE_ACCOUNTS_DIR (or \"default\" for ~/.claude/.credentials.json / macOS Keychain) used for Artifacts and Remote Control (/rc).",
+      "default": "default"
+    },
+    "targetEmail": {
+      "type": "string",
+      "title": "Pinned Account Email",
+      "description": "Optional display email label for the pinned account (leave empty if not needed).",
+      "default": ""
+    },
+    "proxyPort": {
+      "type": "number",
+      "title": "Local Pin Proxy Port",
+      "description": "Local loopback port (1-65535) for the selective MITM proxy separating /v1/messages from /rc and artifact routes.",
+      "default": 43118
+    },
+    "artifactMode": {
+      "type": "string",
+      "title": "Artifact Pinning Mode",
+      "description": "Artifact routing mode: all-to-one (read all, write to pinned), all-to-all (read all, write to active session), one-to-one (pinned only), or off (pass-through).",
+      "default": "all-to-one",
+      "options": [
+        "all-to-one",
+        "all-to-all",
+        "one-to-one",
+        "off"
+      ]
+    },
+    "pinArtifacts": {
+      "type": "boolean",
+      "title": "Pin Artifacts & Docs",
+      "description": "Route /api/artifacts, /api/frame, /v1/pages, and Claude_Docs through the pinned artifact mode.",
+      "default": true
+    },
+    "artifactReadFallback": {
+      "type": "boolean",
+      "title": "Artifact Read Fallback",
+      "description": "When an artifact read returns 403 or 404 on the primary account, automatically fall back to the active session and other discovered accounts; writes remain on the pinned account.",
+      "default": true
+    },
+    "pinRemoteControl": {
+      "type": "boolean",
+      "title": "Pin Remote Control (/rc)",
+      "description": "Route /v1/environments/bridge, /v1/sessions, and /v2/session_ingress to the pinned account.",
+      "default": true
+    }
+  }
+}
