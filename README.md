@@ -507,3 +507,7 @@ npx tsc --noEmit -p .claude-plugin/types/tsconfig.json
 ```
 
 </details>
+
+## Contributing
+
+Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup, test commands, how to pick an issue, and pull request guidelines.
