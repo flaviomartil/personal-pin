@@ -2197,6 +2197,45 @@ test("security: CONNECT blocks loopback/IMDS/RFC1918/Tailscale/ULA and mitmHttps
   assert.equal(upstreamHits, 0);
 });
 
+test("reliability: ensureRunning retries a slow health probe before treating the listener as unverified", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-slow-probe-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  let hits = 0;
+  const slow = http.createServer((req, res) => {
+    hits += 1;
+    if (hits === 1) return;
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise((resolve) => slow.listen(0, "127.0.0.1", resolve));
+  t.after(() => {
+    slow.closeAllConnections();
+    slow.close();
+  });
+  const port = slow.address().port;
+  const stateDir = join(tmpDir, "state");
+  const paths = {
+    stateDir,
+    pidFile: join(stateDir, "daemon.pid"),
+    tokenFile: join(stateDir, "control.token"),
+    lockFile: join(stateDir, "daemon.lock"),
+    configFile: join(stateDir, "config.json"),
+    killFn: () => {},
+  };
+  const cfg = { account: "default", email: "", port, pinArtifacts: true, pinRc: true };
+
+  await assert.rejects(() => ensureRunning(cfg, true, { ...paths, probeRetryTimeoutsMs: [300] }), (err) => {
+    assert.match(err.message, /unverified listener/);
+    assert.doesNotMatch(err.message, /probe_timeout/);
+    return true;
+  });
+  assert.equal(hits, 2);
+
+  hits = 0;
+  await assert.rejects(() => ensureRunning(cfg, true, { ...paths, probeRetryTimeoutsMs: [] }), /probe_timeout/);
+});
+
 test("security & reliability: ensureRunning rejects port squatters and never kills PID -1/0/unverified listeners, and handles concurrent ensure", async (t) => {
   const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-squatter-"));
   t.after(() => rmSync(tmpDir, { recursive: true, force: true }));

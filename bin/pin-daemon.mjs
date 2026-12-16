@@ -5274,7 +5274,11 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
     effectiveCfg.inferenceUrl = desiredInferenceUrl;
 
     const tokenInfo = readControlTokenFile(tokenFile);
-    const probe = await probeDaemonHealth(effectiveCfg.port, tokenInfo?.token || "", 400);
+    let probe = await probeDaemonHealth(effectiveCfg.port, tokenInfo?.token || "", 400);
+    for (const retryMs of opts.probeRetryTimeoutsMs || [1500, 3000]) {
+      if (probe.status !== "unverified" || probe.reason !== "probe_timeout") break;
+      probe = await probeDaemonHealth(effectiveCfg.port, tokenInfo?.token || "", retryMs);
+    }
 
     if (probe.status === "unverified") {
       throw new Error(
