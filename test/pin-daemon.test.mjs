@@ -2914,7 +2914,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     "[personal-pin] Local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node '/plugin-root/bin/pin-daemon.mjs' setup --shell (or /personal-pin setup), then restart Claude Code.";
   assert.ok(hUntrusted.toasts.some((t) => t.msg === expectedUntrustedMsg && t.opts?.timeoutMs === 8000));
   assert.ok(hUntrusted.logs.some((l) => l.msg === expectedUntrustedMsg && l.opts?.to === "transcript"));
-  assert.equal(hUntrusted.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+  assert.equal(hUntrusted.statuses.at(-1), "setup needed (/personal-pin setup)");
 
   // Plugin root with single quote is shell-quoted safely in the untrusted hint
   const hQuotedRoot = createHookHarness(
@@ -2967,7 +2967,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     assert.equal(hTrusted.envMap.get("HTTP_PROXY"), "http://127.0.0.1:43118");
     assert.equal(hTrusted.envMap.get("NODE_USE_ENV_PROXY"), "1");
     assert.equal(hTrusted.envMap.get("NODE_EXTRA_CA_CERTS"), expectedExtraCa);
-    assert.equal(hTrusted.statuses.at(-1), "personal-pin: default · all-to-one");
+    assert.equal(hTrusted.statuses.at(-1), "default · all-to-one");
   }
 
   // Active status reflects health.artifactMode + targetEmail, and minimal mocks without/throwing $.ui.status never throw
@@ -2982,7 +2982,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     },
   );
   await hHealthMode.handlers.get("session.start")(hHealthMode.$, {}, async () => ({}));
-  assert.equal(hHealthMode.statuses.at(-1), "personal-pin: personal@example.com · one-to-one");
+  assert.equal(hHealthMode.statuses.at(-1), "personal@example.com · one-to-one");
 
   for (const statusOverride of [{ omitUiStatus: true }, { throwOnUiStatus: true }]) {
     const hSafeStatus = createHookHarness(
@@ -3014,7 +3014,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     assert.equal(hFail.envMap.get("HTTP_PROXY"), undefined);
     assert.equal(hFail.envMap.get("NODE_USE_ENV_PROXY"), undefined);
     assert.equal(hFail.toasts.length, 1);
-    assert.equal(hFail.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+    assert.equal(hFail.statuses.at(-1), "inactive (/personal-pin status)");
   }
 
   // 4. Invalid userConfig (targetAccount, proxyPort bounds, targetEmail control chars) blocks start & commands
@@ -3030,7 +3030,7 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     await hBad.handlers.get("session.start")(hBad.$, {}, async () => ({}));
     assert.equal(hBad.runCalls.length, 0);
     assert.equal(hBad.envMap.get("HTTPS_PROXY"), undefined);
-    assert.equal(hBad.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+    assert.equal(hBad.statuses.at(-1), "inactive (/personal-pin status)");
     const cmdOut = await hBad.handlers.get("command.run")(hBad.$, { args: "status" });
     assert.match(cmdOut.text, /Invalid plugin configuration/);
   }
@@ -3087,16 +3087,16 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     },
   );
   await hLiveModes.handlers.get("session.start")(hLiveModes.$, {}, async () => ({}));
-  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · all-to-one");
+  assert.equal(hLiveModes.statuses.at(-1), "work@example.com · all-to-one");
 
   await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "all-to-all" });
-  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · all-to-all");
+  assert.equal(hLiveModes.statuses.at(-1), "work@example.com · all-to-all");
 
   await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "mode strict" });
-  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · one-to-one");
+  assert.equal(hLiveModes.statuses.at(-1), "work@example.com · one-to-one");
 
   await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "off" });
-  assert.equal(hLiveModes.statuses.at(-1), "personal-pin: work@example.com · off (rc pinned)");
+  assert.equal(hLiveModes.statuses.at(-1), "work@example.com · off (rc pinned)");
 
   const statusCountBeforeNoOp = hLiveModes.statuses.length;
   await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "mode" });
@@ -3106,7 +3106,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
   await hLiveModes.handlers.get("command.run")(hLiveModes.$, { args: "all-to-one" });
   assert.equal(hLiveModes.statuses.length, statusCountBeforeNoOp);
 
-  // When pinRemoteControl is false, off mode displays concise "personal-pin: off"
+  // When pinRemoteControl is false, off mode displays concise "off"
   const hNoRcOff = createHookHarness(
     { targetAccount: "work", targetEmail: "work@example.com", pinRemoteControl: false },
     {
@@ -3119,7 +3119,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
   );
   await hNoRcOff.handlers.get("session.start")(hNoRcOff.$, {}, async () => ({}));
   await hNoRcOff.handlers.get("command.run")(hNoRcOff.$, { args: "off" });
-  assert.equal(hNoRcOff.statuses.at(-1), "personal-pin: off");
+  assert.equal(hNoRcOff.statuses.at(-1), "off");
 
   // When proxyActive is false (untrusted CA), mode switching does NOT overwrite "setup needed"
   let caTrustedAfterSetup = false;
@@ -3143,16 +3143,16 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     },
   );
   await hSetupPreserve.handlers.get("session.start")(hSetupPreserve.$, {}, async () => ({}));
-  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+  assert.equal(hSetupPreserve.statuses.at(-1), "setup needed (/personal-pin setup)");
   const statusesAfterUntrusted = hSetupPreserve.statuses.length;
   await hSetupPreserve.handlers.get("command.run")(hSetupPreserve.$, { args: "all-to-all" });
   assert.equal(hSetupPreserve.statuses.length, statusesAfterUntrusted);
-  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+  assert.equal(hSetupPreserve.statuses.at(-1), "setup needed (/personal-pin setup)");
 
   // Once CA is trusted, /personal-pin restart activates the proxy and keeps the updated activeMode
   caTrustedAfterSetup = true;
   await hSetupPreserve.handlers.get("command.run")(hSetupPreserve.$, { args: "restart" });
-  assert.equal(hSetupPreserve.statuses.at(-1), "personal-pin: work@example.com · all-to-all");
+  assert.equal(hSetupPreserve.statuses.at(-1), "work@example.com · all-to-all");
 
   // /personal-pin restart checks trust via `restart --json` before mutating session proxy env vars
   const hRestartTrusted = createHookHarness(
@@ -3176,7 +3176,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     restartTrustedOut.text,
     "[personal-pin] Daemon restarted and active on http://127.0.0.1:44118 (work (work@example.com)).",
   );
-  assert.equal(hRestartTrusted.statuses.at(-1), "personal-pin: work@example.com · one-to-one");
+  assert.equal(hRestartTrusted.statuses.at(-1), "work@example.com · one-to-one");
 
   const hRestartUntrusted = createHookHarness(
     { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
@@ -3205,7 +3205,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     restartUntrustedOut.text,
     "[personal-pin] Daemon restarted on http://127.0.0.1:44118, but local CA is not trusted yet; proxy skipped for this session to avoid TLS errors. Run in your terminal: node '/plugin-root/bin/pin-daemon.mjs' setup --shell (or /personal-pin setup), then restart Claude Code.",
   );
-  assert.equal(hRestartUntrusted.statuses.at(-1), "personal-pin: setup needed (/personal-pin setup)");
+  assert.equal(hRestartUntrusted.statuses.at(-1), "setup needed (/personal-pin setup)");
 
   for (const failProcessRun of [
     async () => ({ exitCode: 0, stdout: JSON.stringify({ ok: false }), stderr: "" }),
@@ -3221,7 +3221,7 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     const restartFailOut = await hRestartFail.handlers.get("command.run")(hRestartFail.$, { args: "restart" });
     assert.equal(hRestartFail.envMap.get("HTTPS_PROXY"), undefined);
     assert.match(restartFailOut.text, /Local proxy health check failed|Failed to run|restart failed/);
-    assert.equal(hRestartFail.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+    assert.equal(hRestartFail.statuses.at(-1), "inactive (/personal-pin status)");
   }
 
   // Failing restart flips proxyActive back to false so subsequent mode changes do not overwrite inactive status
@@ -3242,14 +3242,14 @@ test("hooks/register.ts blocks /personal-pin flag injection/unknown commands, ha
     },
   );
   await hRestartDrop.handlers.get("session.start")(hRestartDrop.$, {}, async () => ({}));
-  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: work@example.com · all-to-one");
+  assert.equal(hRestartDrop.statuses.at(-1), "work@example.com · all-to-one");
   failRestartNow = true;
   await hRestartDrop.handlers.get("command.run")(hRestartDrop.$, { args: "restart" });
-  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+  assert.equal(hRestartDrop.statuses.at(-1), "inactive (/personal-pin status)");
   const countAtInactive = hRestartDrop.statuses.length;
   await hRestartDrop.handlers.get("command.run")(hRestartDrop.$, { args: "all-to-all" });
   assert.equal(hRestartDrop.statuses.length, countAtInactive);
-  assert.equal(hRestartDrop.statuses.at(-1), "personal-pin: inactive (/personal-pin status)");
+  assert.equal(hRestartDrop.statuses.at(-1), "inactive (/personal-pin status)");
 
   // /personal-pin setup invokes `pin-daemon.mjs setup --print` (non-mutating) and rejects extra args
   const hSetupCmd = createHookHarness(
@@ -4984,7 +4984,7 @@ test("hooks/register.ts supports read-only and block aliases, preserves them whe
     assert.ok(hCfg.runCalls[0].includes("--artifact-mode"));
     assert.equal(hCfg.runCalls[0][hCfg.runCalls[0].indexOf("--artifact-mode") + 1], mode);
     const expectedBadge =
-      mode === "read-only" ? "personal-pin: work@example.com · read-only" : "personal-pin: block (rc pinned)";
+      mode === "read-only" ? "work@example.com · read-only" : "block (rc pinned)";
     assert.equal(hCfg.statuses.at(-1), expectedBadge);
   }
 
@@ -5009,11 +5009,11 @@ test("hooks/register.ts supports read-only and block aliases, preserves them whe
 
   for (const cmdArgs of ["read-only", "ro", "mode somente-leitura", "no_upload"]) {
     await hLive.handlers.get("command.run")(hLive.$, { args: cmdArgs });
-    assert.equal(hLive.statuses.at(-1), "personal-pin: work@example.com · read-only");
+    assert.equal(hLive.statuses.at(-1), "work@example.com · read-only");
   }
   for (const cmdArgs of ["block", "mode deny", "bloqueado", "none"]) {
     await hLive.handlers.get("command.run")(hLive.$, { args: cmdArgs });
-    assert.equal(hLive.statuses.at(-1), "personal-pin: block (rc pinned)");
+    assert.equal(hLive.statuses.at(-1), "block (rc pinned)");
   }
 
   const hNoRcBlock = createHookHarness(
@@ -5033,7 +5033,7 @@ test("hooks/register.ts supports read-only and block aliases, preserves them whe
   );
   await hNoRcBlock.handlers.get("session.start")(hNoRcBlock.$, {}, async () => ({}));
   await hNoRcBlock.handlers.get("command.run")(hNoRcBlock.$, { args: "block" });
-  assert.equal(hNoRcBlock.statuses.at(-1), "personal-pin: block");
+  assert.equal(hNoRcBlock.statuses.at(-1), "block");
 
   const helpOut = await hLive.handlers.get("command.run")(hLive.$, { args: "help" });
   assert.match(helpOut.text, /read-only \| block/);
@@ -6183,7 +6183,7 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
     "--inference-api-key-file",
     "",
   ]);
-  assert.equal(hCustom.statuses.at(-1), "personal-pin: pin@example.com · all-to-one · llm:api.kimi.com (kimi-for-coding)");
+  assert.equal(hCustom.statuses.at(-1), "pin@example.com · all-to-one · llm:api.kimi.com (kimi-for-coding)");
   assert.ok(hCustom.toasts.some((t) => /ANTHROPIC_BASE_URL.*ANTHROPIC_API_KEY.*hides \/rc/.test(t.msg)));
   assert.ok(hCustom.logs.some((l) => l.opts?.to === "transcript" && /hides \/rc/.test(l.msg)));
   assert.equal(hCustom.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION"), "kimi-for-coding");
@@ -6215,7 +6215,7 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
     },
   );
   await hMissingKey.handlers.get("session.start")(hMissingKey.$, {}, async () => ({}));
-  assert.equal(hMissingKey.statuses.at(-1), "personal-pin: default · all-to-one · llm:!key");
+  assert.equal(hMissingKey.statuses.at(-1), "default · all-to-one · llm:!key");
   assert.ok(hMissingKey.toasts.some((t) => /fail closed \(HTTP 503\)/.test(t.msg)));
   assert.equal(hMissingKey.envMap.get("ANTHROPIC_CUSTOM_MODEL_OPTION"), undefined);
 
@@ -6244,7 +6244,7 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
   );
   await hLoopback.handlers.get("session.start")(hLoopback.$, {}, async () => ({}));
   assert.equal(hLoopback.toasts.length, 0);
-  assert.equal(hLoopback.statuses.at(-1), "personal-pin: default · all-to-one · llm:127.0.0.1:4000");
+  assert.equal(hLoopback.statuses.at(-1), "default · all-to-one · llm:127.0.0.1:4000");
 
   // 3. /personal-pin models command forwarding and validation
   const resSync = await hCustom.handlers.get("command.run")(hCustom.$, {
@@ -6278,7 +6278,17 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
 
   const parsedBad = parsePluginConfig({ inferenceApiKeyEnv: "bad-env" });
   assert.match(parsedBad.configError, /Invalid inferenceApiKeyEnv/);
-  assert.equal(formatStatusBadge(parsePluginConfig({ targetAccount: "default" }), "all-to-one", null), "personal-pin: default · all-to-one");
+  assert.equal(formatStatusBadge(parsePluginConfig({ targetAccount: "default" }), "all-to-one", null), "default · all-to-one");
+});
+
+test("status badges never repeat the plugin name that Claude Code already prefixes", () => {
+  const cfg = parsePluginConfig({ targetAccount: "default", targetEmail: "work@example.com" });
+  for (const mode of ["all-to-one", "all-to-all", "one-to-one", "read-only", "block", "off"]) {
+    for (const pinRemoteControl of [true, false]) {
+      const badge = formatStatusBadge({ ...cfg, pinRemoteControl }, mode, null);
+      assert.doesNotMatch(badge, /^personal-pin:/, `badge for ${mode} must not start with the plugin name`);
+    }
+  }
 });
 
 test("security hardening: NAT64/mapped-IPv6 SSRF, --settings HOME/symlink containment, Keychain stdin-only writes, and CRLF cred hygiene", async (t) => {

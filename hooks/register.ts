@@ -90,8 +90,8 @@ type ResolvedInferenceConfig = {
   configError: string;
 };
 
-const STATUS_INACTIVE = "personal-pin: inactive (/personal-pin status)";
-const STATUS_SETUP_NEEDED = "personal-pin: setup needed (/personal-pin setup)";
+const STATUS_INACTIVE = "inactive (/personal-pin status)";
+const STATUS_SETUP_NEEDED = "setup needed (/personal-pin setup)";
 
 type RuntimeState = {
   nodeBin: string;
@@ -194,11 +194,11 @@ export function formatStatusBadge(
   const targetShort = sanitizeOneLine(cfg.targetEmail || cfg.targetAccount);
   let base: string;
   if (mode === "block") {
-    base = cfg.pinRemoteControl ? "personal-pin: block (rc pinned)" : "personal-pin: block";
+    base = cfg.pinRemoteControl ? "block (rc pinned)" : "block";
   } else if (mode === "off") {
-    base = cfg.pinRemoteControl ? `personal-pin: ${targetShort} · off (rc pinned)` : "personal-pin: off";
+    base = cfg.pinRemoteControl ? `${targetShort} · off (rc pinned)` : "off";
   } else {
-    base = `personal-pin: ${targetShort} · ${mode}`;
+    base = `${targetShort} · ${mode}`;
   }
 
   const ic = getInferenceCustomHealth(health);
