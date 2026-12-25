@@ -57,6 +57,253 @@ export function resolveAccountsDir(env = process.env) {
   return join(homeDir, ".claude", "accounts");
 }
 
+export const HARNESS_IDS = ["claude", "codex", "kimi", "agy"];
+
+export const HARNESS_META = {
+  claude: { dir: "claude", credentialFiles: [".credentials.json"], resumeHint: "claude --resume" },
+  codex: { dir: "codex", credentialFiles: ["auth.json"], resumeHint: "codex exec resume" },
+  kimi: { dir: "kimi", credentialFiles: [join("credentials", "kimi-code.json")], resumeHint: "kimi --resume" },
+  agy: { dir: "antigravity", credentialFiles: [join(".gemini", "antigravity-oauth-token")], resumeHint: "agy --resume" },
+};
+
+const HARNESS_ALIASES = new Map([
+  ["claude", "claude"],
+  ["codex", "codex"],
+  ["kimi", "kimi"],
+  ["kimi-code", "kimi"],
+  ["agy", "agy"],
+  ["antigravity", "agy"],
+]);
+
+export const DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS = 300_000;
+const QUOTA_USAGE_MAX_AGE_MS = 15 * 60_000;
+const QUOTA_BODY_TYPES = new Set(["rate_limit", "quota_exceeded", "usage_limit"]);
+
+/** Normalize a harness id, accepting 'agy' and 'antigravity' as synonyms. Returns null when unknown. */
+export function normalizeHarnessId(raw) {
+  if (typeof raw !== "string") return null;
+  const key = raw.trim().toLowerCase();
+  if (!key) return null;
+  return HARNESS_ALIASES.get(key) || null;
+}
+
+/** Resolve the ai-harness accounts root (<root>/<harness>/<account>) honoring PERSONAL_PIN_ACCOUNTS_ROOT. */
+export function resolveAccountsRoot(env = process.env) {
+  if (typeof env.PERSONAL_PIN_ACCOUNTS_ROOT === "string" && env.PERSONAL_PIN_ACCOUNTS_ROOT.trim()) {
+    return env.PERSONAL_PIN_ACCOUNTS_ROOT.trim();
+  }
+  const homeDir = env.HOME || HOME;
+  return join(homeDir, ".local", "share", "ai-harness", "accounts");
+}
+
+function quotaKeyDigest(key) {
+  return createHash("sha256").update(key).digest("hex");
+}
+
+/** Parse "harness:account=/absolute/creds/path" connection specs (comma-separated lists supported by callers). */
+export function parseHarnessConnectionSpec(raw) {
+  if (typeof raw !== "string") {
+    throw new Error("Invalid harness connection: expected a string.");
+  }
+  if (/[\x00-\x1f\x7f]/.test(raw)) {
+    throw new Error("Invalid harness connection: unsupported control characters.");
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    throw new Error("Invalid harness connection: empty value.");
+  }
+  const eqIdx = trimmed.indexOf("=");
+  if (eqIdx <= 0) {
+    throw new Error(`Invalid harness connection "${sanitizeText(trimmed, 120)}": expected harness:account=/abs/path.`);
+  }
+  const left = trimmed.slice(0, eqIdx).trim();
+  const credsPath = trimmed.slice(eqIdx + 1).trim();
+  const colonIdx = left.indexOf(":");
+  if (colonIdx <= 0 || colonIdx === left.length - 1) {
+    throw new Error(`Invalid harness connection "${sanitizeText(left, 120)}": expected harness:account.`);
+  }
+  const harness = normalizeHarnessId(left.slice(0, colonIdx));
+  if (!harness) {
+    throw new Error(`Invalid harness connection "${sanitizeText(left, 120)}": unknown harness.`);
+  }
+  const account = left.slice(colonIdx + 1).trim();
+  if (!isValidAccountName(account)) {
+    throw new Error(`Invalid harness connection account "${sanitizeText(account, 64)}".`);
+  }
+  if (!credsPath || !isAbsolute(credsPath) || credsPath.includes("\0")) {
+    throw new Error(`Invalid harness connection path for ${harness}:${account}: expected an absolute path.`);
+  }
+  return { harness, account, credsPath: resolve(credsPath) };
+}
+
+export function parseHarnessConnections(raw) {
+  if (raw === undefined || raw === null) return [];
+  const str = String(raw);
+  if (/[\x00-\x1f\x7f]/.test(str)) {
+    throw new Error("Invalid harness connections: unsupported control characters.");
+  }
+  const out = [];
+  const seen = new Set();
+  for (const part of str.split(",")) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const spec = parseHarnessConnectionSpec(seg);
+    const key = `${spec.harness}\0${spec.account}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(spec);
+  }
+  return out;
+}
+
+/**
+ * Discover logged-in accounts for a harness under <accountsRoot>/<harness>/<account>.
+ * Symlinks, invalid account names, and accounts missing a readable credential file are skipped,
+ * matching the protection level of discoverClaudeAccounts.
+ */
+export function discoverHarnessAccounts(harnessRaw, accountsRoot, opts = {}) {
+  const harness = normalizeHarnessId(harnessRaw);
+  if (!harness) return [];
+  const root = accountsRoot || resolveAccountsRoot();
+  const base = join(root, HARNESS_META[harness].dir);
+  const credentialFiles = HARNESS_META[harness].credentialFiles;
+  const accounts = [];
+  let entries;
+  try {
+    const baseSt = lstatSync(base);
+    if (baseSt.isSymbolicLink() || !baseSt.isDirectory()) return accounts;
+    entries = readdirSync(base).sort();
+  } catch {
+    return accounts;
+  }
+  for (const name of entries) {
+    if (!name || name === "default" || !isValidAccountName(name)) continue;
+    const entryPath = join(base, name);
+    let st;
+    try {
+      st = lstatSync(entryPath);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) continue;
+    if (credentialFiles.some((file) => isReadableFile(join(entryPath, file)))) {
+      accounts.push({ harness, account: name, source: "discovered" });
+    }
+  }
+  return accounts;
+}
+
+/** Read ai-harness-compatible quota-usage state (<root>/quota-usage/sha256(harness@account).json). */
+export function readHarnessQuotaUsage(accountsRoot, harnessRaw, account, now = Date.now()) {
+  const harness = normalizeHarnessId(harnessRaw);
+  if (!harness || !accountsRoot) return null;
+  const key = `${HARNESS_META[harness].dir}@${account}`;
+  try {
+    const file = join(accountsRoot, "quota-usage", `${quotaKeyDigest(key)}.json`);
+    const st = lstatSync(file);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 4096) return null;
+    const parsed = JSON.parse(readFileSync(file, "utf8"));
+    if (!parsed || typeof parsed !== "object" || !Number.isFinite(parsed.observedAt)) return null;
+    if (parsed.observedAt > now || now - parsed.observedAt > QUOTA_USAGE_MAX_AGE_MS) return null;
+    if (!Array.isArray(parsed.windows)) return null;
+    let maxUsed = -1;
+    for (const row of parsed.windows) {
+      if (!row || typeof row !== "object") continue;
+      const used = Number(row.used);
+      const resetsAt = Number(row.resetsAt);
+      if (!Number.isFinite(used) || used < 0 || used > 100) continue;
+      if (!Number.isFinite(resetsAt) || resetsAt <= now) continue;
+      if (used > maxUsed) maxUsed = used;
+    }
+    if (maxUsed < 0) return null;
+    return { observedAt: parsed.observedAt, remaining: 100 - maxUsed };
+  } catch {
+    return null;
+  }
+}
+
+/** Parse a Retry-After header value (seconds or HTTP-date) into a cooldown duration in ms. */
+export function parseRetryAfterMs(raw, now = Date.now()) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (/^\d+$/.test(trimmed)) {
+    const secs = Number(trimmed);
+    if (!Number.isFinite(secs) || secs <= 0 || secs > 366 * 86400) return null;
+    return secs * 1000;
+  }
+  const parsed = Date.parse(trimmed);
+  if (Number.isFinite(parsed) && parsed > now) {
+    return Math.min(parsed - now, 366 * 86400_000);
+  }
+  return null;
+}
+
+/** Detect whether an upstream inference response signals quota exhaustion. */
+export function detectQuotaExhaustion(statusCode, headers, bodyBuffer) {
+  const status = Math.trunc(Number(statusCode) || 0);
+  let reason = null;
+  let retryAfterMs = null;
+  let bodyMessage = "";
+
+  if (headers && typeof headers === "object") {
+    for (const [k, v] of Object.entries(headers)) {
+      const lower = k.toLowerCase();
+      if (lower === "retry-after") {
+        const val = Array.isArray(v) ? v[0] : v;
+        const parsed = parseRetryAfterMs(typeof val === "string" ? val : "");
+        if (parsed !== null) retryAfterMs = parsed;
+      } else if (lower.includes("ratelimit") && lower.includes("used")) {
+        const val = Number(Array.isArray(v) ? v[0] : v);
+        if (Number.isFinite(val) && val >= 100 && !reason) reason = "ratelimit_headers";
+      }
+    }
+  }
+
+  let bodyQuotaType = null;
+  if (bodyBuffer && bodyBuffer.length > 0 && bodyBuffer.length <= MAX_RETRY_BODY_BYTES) {
+    try {
+      const parsed = JSON.parse(bodyBuffer.toString("utf8"));
+      const errObj = parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed.error : null;
+      const type =
+        typeof errObj?.type === "string"
+          ? errObj.type
+          : typeof errObj?.error?.type === "string"
+            ? errObj.error.type
+            : typeof parsed?.type === "string" && QUOTA_BODY_TYPES.has(parsed.type)
+              ? parsed.type
+              : null;
+      if (type && QUOTA_BODY_TYPES.has(type)) {
+        bodyQuotaType = type;
+        bodyMessage = typeof errObj?.message === "string" ? errObj.message : "";
+      }
+    } catch {}
+  }
+
+  if (status === 429) reason = reason || "http_429";
+  if (bodyQuotaType && !reason) reason = `error_${bodyQuotaType}`;
+  if (reason && !retryAfterMs && bodyMessage) {
+    const relative = /(?:retry[\s-]*after|try\s+again\s+in|resets?\s+in)\s*[:=]?\s*(\d+(?:\.\d+)?)\s*(hours?|hrs?|minutes?|mins?|seconds?|secs?|ms|milliseconds?|s|m|h)/i.exec(
+      bodyMessage,
+    );
+    if (relative) {
+      const value = Number(relative[1]);
+      const unit = relative[2].toLowerCase();
+      const mult =
+        unit === "ms" || unit.startsWith("millisecond")
+          ? 1
+          : unit.startsWith("s")
+            ? 1000
+            : unit.startsWith("m")
+              ? 60_000
+              : 3_600_000;
+      retryAfterMs = Math.min(value * mult, 366 * 86_400_000);
+    }
+  }
+  if (!reason) return { hit: false };
+  return { hit: true, reason, retryAfterMs };
+}
+
 const STATE_DIR = resolveStateDir();
 const CERT_DIR = join(STATE_DIR, "certs");
 const PID_FILE = join(STATE_DIR, "daemon.pid");
@@ -694,6 +941,14 @@ export function loadPersistedConfig(configFile = CONFIG_FILE) {
         out.inferenceApiKeyFile = normalizeInferenceApiKeyFile(parsed.inferenceApiKeyFile);
       } catch {}
     }
+    if (typeof parsed.quotaFailover === "boolean") {
+      out.quotaFailover = parsed.quotaFailover;
+    }
+    if (typeof parsed.quotaFailoverCooldownMs === "number" && Number.isFinite(parsed.quotaFailoverCooldownMs)) {
+      if (parsed.quotaFailoverCooldownMs >= 1000 && parsed.quotaFailoverCooldownMs <= 86_400_000) {
+        out.quotaFailoverCooldownMs = Math.trunc(parsed.quotaFailoverCooldownMs);
+      }
+    }
     return out;
   } catch {
     return {};
@@ -715,6 +970,12 @@ export function savePersistedConfig(cfg, configFile = CONFIG_FILE) {
   const inferenceAuthHeader = normalizeInferenceAuthHeader(cfg.inferenceAuthHeader);
   const inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(cfg.inferenceApiKeyEnv);
   const inferenceApiKeyFile = normalizeInferenceApiKeyFile(cfg.inferenceApiKeyFile);
+  const quotaFailover = Boolean(cfg.quotaFailover);
+  const rawCooldown = Number(cfg.quotaFailoverCooldownMs);
+  const quotaFailoverCooldownMs =
+    Number.isFinite(rawCooldown) && rawCooldown >= 1000 && rawCooldown <= 86_400_000
+      ? Math.trunc(rawCooldown)
+      : DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS;
 
   const payload = {
     artifactMode: mode,
@@ -725,6 +986,8 @@ export function savePersistedConfig(cfg, configFile = CONFIG_FILE) {
     inferenceAuthHeader,
     inferenceApiKeyEnv,
     inferenceApiKeyFile,
+    quotaFailover,
+    quotaFailoverCooldownMs,
     updatedAt: new Date().toISOString(),
   };
   writeFileAtomic(configFile, JSON.stringify(payload, null, 2) + "\n", 0o600);
@@ -805,6 +1068,27 @@ export function parseArgs(argv, env = process.env) {
     inferenceApiKeyFile: normalizeInferenceApiKeyFile(env.PERSONAL_PIN_INFERENCE_API_KEY_FILE),
     inferenceApiKeyFileExplicit: env.PERSONAL_PIN_INFERENCE_API_KEY_FILE !== undefined,
     allowPrivateInference: env.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
+    quotaFailover: env.PERSONAL_PIN_QUOTA_FAILOVER === "1",
+    quotaFailoverExplicit: env.PERSONAL_PIN_QUOTA_FAILOVER !== undefined,
+    quotaFailoverCooldownMs: (() => {
+      const raw = env.PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS;
+      if (raw === undefined || String(raw).trim() === "") return DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS;
+      const parsed = Number(String(raw).trim());
+      if (!Number.isFinite(parsed) || parsed < 1000 || parsed > 86_400_000) {
+        throw new Error(
+          `Invalid PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS "${sanitizeText(raw, 64)}". Expected integer 1000..86400000.`,
+        );
+      }
+      return Math.trunc(parsed);
+    })(),
+    harnessAccounts: (() => {
+      try {
+        return parseHarnessConnections(env.PERSONAL_PIN_HARNESS_ACCOUNTS);
+      } catch (err) {
+        throw new Error(err?.message || "Invalid PERSONAL_PIN_HARNESS_ACCOUNTS.");
+      }
+    })(),
+    harnessFilter: "",
     modelsSync: false,
     modelsClear: false,
     modelsReplace: false,
@@ -885,6 +1169,46 @@ export function parseArgs(argv, env = process.env) {
       args.inferenceApiKeyFile = normalizeInferenceApiKeyFile(requireFlagValue(a, i));
       args.inferenceApiKeyFileExplicit = true;
       i += 1;
+    } else if (a === "--quota-failover") {
+      const next = rawArgv[i + 1] !== undefined ? String(rawArgv[i + 1]) : "";
+      if (next === "0" || next === "1") {
+        args.quotaFailover = next === "1";
+        i += 1;
+      } else {
+        args.quotaFailover = true;
+      }
+      args.quotaFailoverExplicit = true;
+    } else if (a === "--no-quota-failover") {
+      args.quotaFailover = false;
+      args.quotaFailoverExplicit = true;
+    } else if (a === "--quota-failover-cooldown-ms") {
+      const rawCooldown = requireFlagValue(a, i).trim();
+      i += 1;
+      if (!/^\d+$/.test(rawCooldown)) {
+        throw new Error(`Invalid --quota-failover-cooldown-ms "${sanitizeText(rawCooldown, 64)}". Expected integer 1000..86400000.`);
+      }
+      const parsedCooldown = Number(rawCooldown);
+      if (!Number.isInteger(parsedCooldown) || parsedCooldown < 1000 || parsedCooldown > 86_400_000) {
+        throw new Error(`Invalid --quota-failover-cooldown-ms "${sanitizeText(rawCooldown, 64)}". Expected integer 1000..86400000.`);
+      }
+      args.quotaFailoverCooldownMs = parsedCooldown;
+    } else if (a === "--harness-accounts") {
+      const extra = parseHarnessConnections(requireFlagValue(a, i));
+      i += 1;
+      const seen = new Set(args.harnessAccounts.map((c) => `${c.harness}\0${c.account}`));
+      for (const spec of extra) {
+        const key = `${spec.harness}\0${spec.account}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        args.harnessAccounts.push(spec);
+      }
+    } else if (a === "--harness") {
+      const rawHarness = requireFlagValue(a, i).trim();
+      i += 1;
+      if (!normalizeHarnessId(rawHarness)) {
+        throw new Error(`Invalid --harness "${sanitizeText(rawHarness, 64)}". Valid harnesses: ${HARNESS_IDS.join(", ")}.`);
+      }
+      args.harnessFilter = normalizeHarnessId(rawHarness);
     } else if (a === "--sync") {
       args.modelsSync = true;
     } else if (a === "--clear") {
@@ -994,6 +1318,9 @@ export function parseArgs(argv, env = process.env) {
   }
   if (args.modelsReplace && !args.modelsSync) {
     throw new Error("Flag --replace requires --sync.");
+  }
+  if (args.harnessFilter && args.cmd !== "accounts" && args.cmd !== "failover" && args.cmd !== "help") {
+    throw new Error('Flag --harness is only valid with "accounts" or "failover".');
   }
   return args;
 }
@@ -3115,6 +3442,9 @@ export async function createPinServer(cfg, deps = {}) {
     inferenceAuthHeader: "x-api-key",
     inferenceApiKeyEnv: DEFAULT_INFERENCE_API_KEY_ENV,
     inferenceApiKeyFile: "",
+    quotaFailover: false,
+    quotaFailoverCooldownMs: DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS,
+    harnessAccounts: [],
     ...cfg,
   };
   assertValidAccountName(String(liveCfg.account || "default").trim(), "account");
@@ -3147,6 +3477,12 @@ export async function createPinServer(cfg, deps = {}) {
     if (!liveCfg.inferenceApiKeyFileExplicit && saved.inferenceApiKeyFile !== undefined) {
       liveCfg.inferenceApiKeyFile = saved.inferenceApiKeyFile;
     }
+    if (!liveCfg.quotaFailoverExplicit && saved.quotaFailover !== undefined) {
+      liveCfg.quotaFailover = saved.quotaFailover;
+    }
+    if (saved.quotaFailoverCooldownMs !== undefined && !liveCfg.quotaFailoverCooldownExplicit) {
+      liveCfg.quotaFailoverCooldownMs = saved.quotaFailoverCooldownMs;
+    }
   }
   const initialMode = resolveEffectiveArtifactMode(liveCfg);
   liveCfg.artifactMode = initialMode;
@@ -3172,6 +3508,20 @@ export async function createPinServer(cfg, deps = {}) {
   liveCfg.inferenceUrl = customInferenceEndpoint
     ? `${customInferenceEndpoint.origin}${customInferenceEndpoint.pathname === "/" ? "" : customInferenceEndpoint.pathname.replace(/\/+$/, "")}`
     : "";
+  liveCfg.quotaFailover = Boolean(liveCfg.quotaFailover);
+  const rawLiveCooldown = Number(liveCfg.quotaFailoverCooldownMs);
+  liveCfg.quotaFailoverCooldownMs =
+    Number.isFinite(rawLiveCooldown) && rawLiveCooldown >= 1000 && rawLiveCooldown <= 86_400_000
+      ? Math.trunc(rawLiveCooldown)
+      : DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS;
+  const liveHarnessAccounts = Array.isArray(liveCfg.harnessAccounts)
+    ? liveCfg.harnessAccounts.filter(
+        (c) => c && normalizeHarnessId(c.harness) && isValidAccountName(String(c.account || "")),
+      )
+    : [];
+
+  const accountsRoot = deps.accountsRoot || envObj.PERSONAL_PIN_ACCOUNTS_ROOT || resolveAccountsRoot(envObj);
+  const legacyClaudeAccountsDir = deps.accountsBaseDir || envObj.PERSONAL_PIN_ACCOUNTS_DIR || envObj.CLAUDE_ACCOUNTS_DIR || resolveAccountsDir(envObj);
 
   const apiLeaf = ensureLeafCertForHost("api.anthropic.com", certDir, caCertPath, caKeyPath);
   const mcpLeaf = ensureLeafCertForHost("mcp-proxy.anthropic.com", certDir, caCertPath, caKeyPath);
@@ -3227,7 +3577,172 @@ export async function createPinServer(cfg, deps = {}) {
     lastRefresh: { at: null, ok: null, error: null },
     lastPinnedAt: null,
     lastPinnedPath: null,
+    quotaFailover: {
+      rotations: 0,
+      lastRotationAt: null,
+      lastHarness: null,
+      lastFrom: null,
+      lastTo: null,
+      lastReason: null,
+    },
   };
+
+  // Independent per-harness failover state (active account, cooldowns, rotation metadata).
+  const failoverState = new Map();
+  function getHarnessState(harness) {
+    const id = normalizeHarnessId(harness);
+    if (!failoverState.has(id)) {
+      failoverState.set(id, {
+        harness: id,
+        activeAccount: null,
+        previousAccount: null,
+        rotations: 0,
+        lastRotationAt: null,
+        cooldowns: new Map(),
+      });
+    }
+    return failoverState.get(id);
+  }
+
+  function resolveCooldownMs() {
+    const raw = Number(liveCfg.quotaFailoverCooldownMs);
+    return Number.isFinite(raw) && raw >= 1000 && raw <= 86_400_000 ? raw : DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS;
+  }
+
+  function noteAccountCooldown(harness, account, reason, retryAfterMs, at) {
+    const st = getHarnessState(harness);
+    const until = at + (Number.isFinite(retryAfterMs) && retryAfterMs > 0 ? retryAfterMs : resolveCooldownMs());
+    st.cooldowns.set(account, { until, reason: sanitizeText(reason, 64) });
+    logFn(
+      `quota_failover cooldown harness=${st.harness} account=${sanitizeText(account, 64)} reason=${sanitizeText(reason, 64)} until=${new Date(until).toISOString()}`,
+    );
+    return until;
+  }
+
+  function isAccountCoolingDown(harness, account, at) {
+    const st = getHarnessState(harness);
+    const entry = st.cooldowns.get(account);
+    if (!entry) return false;
+    if (entry.until <= at) {
+      st.cooldowns.delete(account);
+      return false;
+    }
+    return true;
+  }
+
+  function readAccountQuotaRemaining(harness, account, at) {
+    const discovered = readHarnessQuotaUsage(accountsRoot, harness, account, at);
+    if (discovered) return discovered.remaining;
+    return null;
+  }
+
+  /** Gather the sanitized connection pool for one harness (never includes tokens or key material). */
+  function buildHarnessPool(harnessRaw, at, opts = {}) {
+    const harness = normalizeHarnessId(harnessRaw);
+    if (!harness) return null;
+    const skipDiscovery = Boolean(opts.skipDiscovery);
+    const st = getHarnessState(harness);
+    const byKey = new Map();
+    const addEntry = (account, source, credsPath) => {
+      if (!isValidAccountName(account)) return;
+      const key = account;
+      if (byKey.has(key)) {
+        const existing = byKey.get(key);
+        if (existing.source === "discovered" && source !== "discovered") existing.source = source;
+        return;
+      }
+      byKey.set(key, { harness, account, source, credsPath: credsPath || null });
+    };
+
+    if (harness === "claude") {
+      addEntry(liveCfg.account, "pinned", resolvePathsForAccount(liveCfg.account).credsPath);
+      if (!skipDiscovery) {
+        for (const entry of discoverAccountsFn(legacyClaudeAccountsDir, liveCfg.account) || []) {
+          const name = typeof entry === "string" ? entry : entry?.account;
+          if (name && name !== liveCfg.account) addEntry(name, "discovered", entry?.credsPath);
+        }
+      }
+    }
+    if (!skipDiscovery) {
+      for (const entry of discoverHarnessAccounts(harness, accountsRoot)) {
+        addEntry(entry.account, entry.source);
+      }
+    }
+    for (const conn of liveHarnessAccounts) {
+      if (normalizeHarnessId(conn.harness) !== harness) continue;
+      addEntry(String(conn.account), "registered", conn.credsPath);
+    }
+
+    const accounts = [];
+    for (const entry of byKey.values()) {
+      let credsOk = true;
+      if (entry.credsPath) {
+        credsOk = isReadableFile(entry.credsPath);
+      }
+      const quotaRemaining = readAccountQuotaRemaining(harness, entry.account, at);
+      const coolingDown = isAccountCoolingDown(harness, entry.account, at);
+      const exhausted = quotaRemaining !== null && quotaRemaining <= 0;
+      const cooldownEntry = st.cooldowns.get(entry.account) || null;
+      accounts.push({
+        harness,
+        account: entry.account,
+        source: entry.source,
+        credsOk,
+        quotaRemaining,
+        status: coolingDown || exhausted ? "cooldown" : "active",
+        cooldownUntil: cooldownEntry && cooldownEntry.until > at ? safeIsoDate(cooldownEntry.until) : null,
+        cooldownReason: cooldownEntry && cooldownEntry.until > at ? cooldownEntry.reason : null,
+      });
+    }
+    accounts.sort((a, b) => a.account.localeCompare(b.account));
+    return {
+      harness,
+      resumeHint: HARNESS_META[harness].resumeHint,
+      activeAccount: st.activeAccount,
+      previousAccount: st.previousAccount,
+      rotations: st.rotations,
+      lastRotationAt: st.lastRotationAt,
+      accounts,
+    };
+  }
+
+  function buildFailoverSnapshot(opts = {}) {
+    const at = nowFn();
+    const skipDiscovery = !liveCfg.quotaFailover && !opts.full;
+    const harnesses = {};
+    for (const harness of HARNESS_IDS) {
+      harnesses[harness] = buildHarnessPool(harness, at, { skipDiscovery });
+    }
+    return {
+      enabled: Boolean(liveCfg.quotaFailover),
+      cooldownMs: resolveCooldownMs(),
+      accountsRoot,
+      rotations: stats.quotaFailover.rotations,
+      lastRotationAt: stats.quotaFailover.lastRotationAt,
+      lastHarness: stats.quotaFailover.lastHarness,
+      lastFrom: stats.quotaFailover.lastFrom,
+      lastTo: stats.quotaFailover.lastTo,
+      lastReason: stats.quotaFailover.lastReason,
+      harnesses,
+    };
+  }
+
+  function recordRotation(harness, fromAccount, toAccount, reason, at) {
+    const st = getHarnessState(harness);
+    st.previousAccount = fromAccount;
+    st.activeAccount = toAccount;
+    st.rotations += 1;
+    st.lastRotationAt = new Date(at).toISOString();
+    stats.quotaFailover.rotations += 1;
+    stats.quotaFailover.lastRotationAt = st.lastRotationAt;
+    stats.quotaFailover.lastHarness = harness;
+    stats.quotaFailover.lastFrom = fromAccount;
+    stats.quotaFailover.lastTo = toAccount;
+    stats.quotaFailover.lastReason = sanitizeText(reason, 64);
+    logFn(
+      `quota_failover rotation harness=${harness} from=${sanitizeText(fromAccount || "session", 64)} to=${sanitizeText(toAccount, 64)} reason=${sanitizeText(reason, 64)}`,
+    );
+  }
 
   function syncDerivedCfg() {
     const mode = resolveEffectiveArtifactMode(liveCfg);
@@ -3241,6 +3756,7 @@ export async function createPinServer(cfg, deps = {}) {
     stats.pinArtifacts = liveCfg.pinArtifacts;
     stats.artifactReadFallbackEnabled = liveCfg.artifactReadFallback;
     stats.upstreamDirect = liveCfg.upstreamDirect !== false;
+    stats.quotaFailoverEnabled = Boolean(liveCfg.quotaFailover);
   }
 
   const discoverAccountsFn =
@@ -3584,6 +4100,7 @@ export async function createPinServer(cfg, deps = {}) {
         keyConfigured: customInferenceEndpoint ? Boolean(keyInfo.key) : false,
         keySource: customInferenceEndpoint ? keyInfo.source : "none",
       },
+      quotaFailover: buildFailoverSnapshot(),
       logFile,
     };
   }
@@ -4274,6 +4791,133 @@ export async function createPinServer(cfg, deps = {}) {
           );
         };
 
+        if (kind === "inference" && !customInferenceEndpoint && liveCfg.quotaFailover) {
+          const failoverHandled = await (async () => {
+            if (isResponseClosed() || res.headersSent) return true;
+            if (contentLenRaw !== "" && (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_RETRY_BODY_BYTES)) {
+              return false; // body too large to replay safely: keep legacy pass-through
+            }
+            const foBody = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
+            if (isResponseClosed()) return true;
+            if (!foBody.ok) return true;
+            if (!foBody.buffered) return false; // oversized: legacy pass-through
+
+            const at = nowFn();
+            const pool = buildHarnessPool("claude", at);
+            const poolState = getHarnessState("claude");
+            const incomingTok = extractBearerToken(req.headers);
+
+            const eligibleNames = new Set(
+              pool.accounts.filter((a) => a.status === "active" && a.credsOk).map((a) => a.account),
+            );
+            if (eligibleNames.size === 0) return false; // no pooled credentials: legacy pass-through
+
+            // Resolve tokens for every pooled account (auth stores cache by stat key, so repeat
+            // calls are cheap) so the session's own account can be identified even while cooling down.
+            const authsByAccount = new Map();
+            for (const entry of pool.accounts) {
+              if (!entry.credsOk) continue;
+              const store = getAuthStore(entry.account);
+              const auth = await store.getPinnedAuth(entry.account);
+              if (isResponseClosed()) return true;
+              if (auth?.accessToken) authsByAccount.set(entry.account, auth);
+            }
+            if (authsByAccount.size === 0) return false;
+
+            const sessionAccountName = incomingTok
+              ? [...authsByAccount.entries()].find(([, a]) => a.accessToken === incomingTok)?.[0] ?? null
+              : null;
+
+            // Try order: eligible session account first (original headers preserve context), then the
+            // tracked active account, then the remaining eligible accounts. Each account is tried at
+            // most once per request, and cooling/exhausted accounts are never contacted.
+            const ordered = [];
+            const seen = new Set();
+            const pushName = (name) => {
+              if (!name || seen.has(name) || !eligibleNames.has(name) || !authsByAccount.has(name)) return;
+              seen.add(name);
+              ordered.push(name);
+            };
+            pushName(sessionAccountName);
+            pushName(poolState.activeAccount);
+            for (const name of eligibleNames) pushName(name);
+            if (ordered.length === 0) return false;
+
+            const tryOrder = ordered.map((name) => ({
+              account: name,
+              auth: authsByAccount.get(name),
+              useOriginalHeaders: name === sessionAccountName,
+            }));
+
+            // The request body was fully buffered above so each candidate replay is byte-identical.
+            bodyPlan = { ok: true, buffered: true, body: foBody.body, prefixChunks: [] };
+
+            let rotationRecorded = false;
+            let lastQuotaResp = null;
+            let firstNetError = null;
+            let proactiveReason = null;
+
+            for (const cand of tryOrder) {
+              if (isResponseClosed()) {
+                finished = true;
+                return true;
+              }
+              const isSessionCandidate = cand.useOriginalHeaders;
+              const outHeaders = cand.useOriginalHeaders ? { ...req.headers } : rewritePinnedHeaders(req.headers, cand.auth);
+              const captureFn = (code) => code === 429 || (code >= 400 && code < 500);
+              const result = await dispatchSingleRequest(outHeaders, captureFn);
+              if (result.kind === "closed") {
+                finished = true;
+                return true;
+              }
+              if (result.kind === "piped") {
+                if (isSessionCandidate) {
+                  poolState.activeAccount = sessionAccountName;
+                } else if (poolState.activeAccount !== cand.account) {
+                  const fromAccount = sessionAccountName ?? poolState.activeAccount;
+                  if (!rotationRecorded) {
+                    recordRotation("claude", fromAccount, cand.account, proactiveReason || "quota_failover", at);
+                    rotationRecorded = true;
+                  } else {
+                    poolState.activeAccount = cand.account;
+                  }
+                }
+                return true;
+              }
+              if (result.kind === "captured") {
+                const quotaHit = detectQuotaExhaustion(result.statusCode, result.headers, result.body);
+                if (quotaHit.hit) {
+                  noteAccountCooldown("claude", cand.account, quotaHit.reason, quotaHit.retryAfterMs, nowFn());
+                  lastQuotaResp = result;
+                  if (isSessionCandidate) proactiveReason = quotaHit.reason;
+                  continue;
+                }
+                replayCapturedError(result);
+                return true;
+              }              if (result.kind === "request_error") {
+                if (!firstNetError) firstNetError = result.err;
+                continue;
+              }
+              if (result.kind === "upstream_read_error") {
+                if (!firstNetError) firstNetError = new Error("personal_pin_upstream_read_error");
+                continue;
+              }
+              return true;
+            }
+
+            if (lastQuotaResp) {
+              replayCapturedError(lastQuotaResp);
+              return true;
+            }
+            if (firstNetError) {
+              sendUpstreamError502(firstNetError);
+              return true;
+            }
+            return false;
+          })();
+          if (failoverHandled) return;
+        }
+
         if (!readFallbackEligible) {
           if (!shouldPinPrimaryAuth) {
             const passRes = await dispatchSingleRequest({ ...req.headers }, null);
@@ -4597,7 +5241,11 @@ export async function createPinServer(cfg, deps = {}) {
   const proxyServer = http.createServer({ noDelay: true }, async (req, res) => {
     try {
       const cleanUrl = String(req.url || "/").split("?")[0];
-      if (cleanUrl === "/__personal_pin_health" || cleanUrl === "/__personal_pin_config") {
+      if (
+        cleanUrl === "/__personal_pin_health" ||
+        cleanUrl === "/__personal_pin_config" ||
+        cleanUrl === "/__personal_pin_accounts"
+      ) {
         const portNow = actualPort();
         if (!isAllowedLocalControlHost(req.headers.host, portNow)) {
           res.writeHead(403, { "Content-Type": "application/json" });
@@ -4624,6 +5272,12 @@ export async function createPinServer(cfg, deps = {}) {
         if (req.method === "GET" && cleanUrl === "/__personal_pin_health") {
           res.writeHead(200, respHeaders);
           res.end(JSON.stringify(buildHealthSnapshot()));
+          return;
+        }
+
+        if (req.method === "GET" && cleanUrl === "/__personal_pin_accounts") {
+          res.writeHead(200, respHeaders);
+          res.end(JSON.stringify({ ok: true, port: actualPort(), quotaFailover: buildFailoverSnapshot({ full: true }) }));
           return;
         }
 
@@ -4713,6 +5367,23 @@ export async function createPinServer(cfg, deps = {}) {
             }
             nextCfg.upstreamDirect = parsed.upstreamDirect;
           }
+          if (parsed.quotaFailover !== undefined) {
+            if (typeof parsed.quotaFailover !== "boolean") {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_quota_failover" }));
+              return;
+            }
+            nextCfg.quotaFailover = parsed.quotaFailover;
+          }
+          if (parsed.quotaFailoverCooldownMs !== undefined) {
+            const rawCd = Number(parsed.quotaFailoverCooldownMs);
+            if (!Number.isFinite(rawCd) || rawCd < 1000 || rawCd > 86_400_000) {
+              res.writeHead(400, { "Content-Type": "application/json" });
+              res.end(JSON.stringify({ ok: false, error: "invalid_quota_failover_cooldown_ms" }));
+              return;
+            }
+            nextCfg.quotaFailoverCooldownMs = Math.trunc(rawCd);
+          }
 
           if (configFile) {
             savePersistedConfig(nextCfg, configFile);
@@ -4723,13 +5394,15 @@ export async function createPinServer(cfg, deps = {}) {
           liveCfg.email = nextCfg.email;
           liveCfg.pinRc = nextCfg.pinRc;
           liveCfg.upstreamDirect = nextCfg.upstreamDirect;
+          liveCfg.quotaFailover = Boolean(nextCfg.quotaFailover);
+          liveCfg.quotaFailoverCooldownMs = nextCfg.quotaFailoverCooldownMs;
           liveCfg.artifactModeExplicit = modeExplicit;
           liveCfg.accountExplicit = accountExplicit;
           liveCfg.emailExplicit = emailExplicit;
 
           syncDerivedCfg();
           getAuthStore(liveCfg.account);
-          logFn(`config_updated artifactMode=${liveCfg.artifactMode} account=${liveCfg.account}`);
+          logFn(`config_updated artifactMode=${liveCfg.artifactMode} account=${liveCfg.account} quotaFailover=${liveCfg.quotaFailover}`);
 
           res.writeHead(200, respHeaders);
           res.end(JSON.stringify(buildHealthSnapshot()));
@@ -4913,6 +5586,16 @@ function mergeSavedConfig(cfg, configFile = CONFIG_FILE) {
   }
   if (!merged.inferenceApiKeyFileExplicit && saved.inferenceApiKeyFile !== undefined) {
     merged.inferenceApiKeyFile = saved.inferenceApiKeyFile;
+  }
+  if (!merged.quotaFailoverExplicit && saved.quotaFailover !== undefined) {
+    merged.quotaFailover = saved.quotaFailover;
+  }
+  if (saved.quotaFailoverCooldownMs !== undefined && !merged.quotaFailoverCooldownExplicit) {
+    merged.quotaFailoverCooldownMs = saved.quotaFailoverCooldownMs;
+  }
+  merged.quotaFailover = Boolean(merged.quotaFailover);
+  if (!Number.isFinite(Number(merged.quotaFailoverCooldownMs))) {
+    merged.quotaFailoverCooldownMs = DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS;
   }
   merged.artifactMode = resolveEffectiveArtifactMode(merged);
   merged.pinArtifacts = isArtifactPinningEnabledForMode(merged.artifactMode);
@@ -5179,6 +5862,52 @@ export async function queryHealth(port, controlToken = null, timeoutMs = 400, to
   return probe.status === "ok" ? probe.health : null;
 }
 
+/** Query the authenticated multi-harness accounts snapshot from a running daemon (null when unavailable). */
+export function queryAccountsSnapshot(port, controlToken = null, timeoutMs = 1500, tokenFile = TOKEN_FILE) {
+  const token = controlToken ?? readControlTokenFile(tokenFile)?.token ?? "";
+  if (!token) return Promise.resolve(null);
+  return new Promise((resolve) => {
+    const req = http.get(
+      {
+        hostname: "127.0.0.1",
+        port,
+        path: "/__personal_pin_accounts",
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Authorization: `Bearer ${token}`,
+          Connection: "close",
+        },
+        timeout: timeoutMs,
+      },
+      (res) => {
+        const chunks = [];
+        let total = 0;
+        res.on("data", (c) => {
+          total += c.length;
+          if (total <= 128 * 1024) chunks.push(c);
+        });
+        res.on("end", () => {
+          if (res.statusCode !== 200) {
+            resolve(null);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+            resolve(parsed && parsed.ok === true ? parsed : null);
+          } catch {
+            resolve(null);
+          }
+        });
+      },
+    );
+    req.on("error", () => resolve(null));
+    req.on("timeout", () => {
+      req.destroy();
+      resolve(null);
+    });
+  });
+}
+
 /** Send an authenticated config update to a verified running daemon. */
 export function postConfigUpdate(port, payload, controlToken = null, timeoutMs = 1500, tokenFile = TOKEN_FILE) {
   const token = controlToken ?? readControlTokenFile(tokenFile)?.token ?? "";
@@ -5348,6 +6077,17 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
         if ((effectiveCfg.upstreamDirect !== false) !== Boolean(current.upstreamDirect)) {
           patch.upstreamDirect = effectiveCfg.upstreamDirect !== false;
         }
+        if (effectiveCfg.quotaFailoverExplicit && Boolean(effectiveCfg.quotaFailover) !== Boolean(current.quotaFailover?.enabled)) {
+          patch.quotaFailover = Boolean(effectiveCfg.quotaFailover);
+        }
+        const currentCooldown = Number(current.quotaFailover?.cooldownMs);
+        if (
+          effectiveCfg.quotaFailoverCooldownExplicit &&
+          Number.isFinite(currentCooldown) &&
+          currentCooldown !== effectiveCfg.quotaFailoverCooldownMs
+        ) {
+          patch.quotaFailoverCooldownMs = effectiveCfg.quotaFailoverCooldownMs;
+        }
         if (Object.keys(patch).length > 0) {
           const updated = await postConfigUpdate(effectiveCfg.port, patch, tokenInfo.token);
           if (!updated || !updated.ok) {
@@ -5457,6 +6197,15 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
     if (effectiveCfg.inferenceApiKeyFileExplicit || effectiveCfg.inferenceApiKeyFile) {
       spawnArgs.push("--inference-api-key-file", effectiveCfg.inferenceApiKeyFile || "");
     }
+    if (effectiveCfg.quotaFailoverExplicit || effectiveCfg.quotaFailover) {
+      spawnArgs.push("--quota-failover", effectiveCfg.quotaFailover ? "1" : "0");
+    }
+    if (effectiveCfg.quotaFailoverCooldownExplicit) {
+      spawnArgs.push("--quota-failover-cooldown-ms", String(effectiveCfg.quotaFailoverCooldownMs));
+    }
+    for (const conn of effectiveCfg.harnessAccounts || []) {
+      spawnArgs.push("--harness-accounts", `${conn.harness}:${conn.account}=${conn.credsPath}`);
+    }
 
     const child = spawn(process.execPath, spawnArgs, {
       detached: true,
@@ -5560,6 +6309,12 @@ export function formatStatus(health, cfg) {
       `  401 Recovery: detected=${health.auth401.detected ?? 0} | disk=${health.auth401.diskReloads ?? 0} | refresh=${health.auth401.refreshes ?? 0} | ok=${health.auth401.recoveries ?? 0} | failures=${health.auth401.failures ?? 0}`,
     );
   }
+  const qf = health.quotaFailover && typeof health.quotaFailover === "object" ? health.quotaFailover : null;
+  if (qf && qf.enabled) {
+    const rot = qf.rotations ?? 0;
+    const lastRot = qf.lastRotationAt ? ` | last=${sanitizeText(qf.lastFrom || "?", 32)}->${sanitizeText(qf.lastTo || "?", 32)} at ${sanitizeText(qf.lastRotationAt, 64)}` : "";
+    lines.push(`  Quota Failover: ON (cooldown=${qf.cooldownMs ?? 0}ms) | rotations=${rot}${lastRot}`);
+  }
   if (health.pool) {
     lines.push(
       `  Upstream pool: active=${health.pool.activeSockets} free=${health.pool.freeSockets} queued=${health.pool.queuedRequests} max=${health.pool.maxSockets}`,
@@ -5589,6 +6344,61 @@ export function formatStatus(health, cfg) {
   return lines.join("\n");
 }
 
+/** Format the multi-harness connection pool (sanitized: never includes tokens, keys, or secret material). */
+export function formatAccountsOutput(health, harnessFilter = "") {
+  const qf = health?.quotaFailover && typeof health.quotaFailover === "object" ? health.quotaFailover : null;
+  if (!health || health.ok !== true || !qf) {
+    return `[personal-pin] OFFLINE on 127.0.0.1:${health?.port ?? "?"}`;
+  }
+  const wanted = normalizeHarnessId(harnessFilter);
+  if (harnessFilter && !wanted) {
+    return `[personal-pin] Unknown harness "${sanitizeText(harnessFilter, 64)}". Valid harnesses: ${HARNESS_IDS.join(", ")} (antigravity is an alias of agy).`;
+  }
+  const lines = [`[personal-pin] Accounts (ai-harness root: ${sanitizeText(qf.accountsRoot || "", 200)})`];
+  for (const harness of HARNESS_IDS) {
+    if (wanted && harness !== wanted) continue;
+    const pool = qf.harnesses?.[harness];
+    if (!pool) continue;
+    const accounts = Array.isArray(pool.accounts) ? pool.accounts : [];
+    lines.push(`  ${harness}: ${accounts.length} connection(s)${pool.activeAccount ? ` | active=${sanitizeText(pool.activeAccount, 64)}` : ""}`);
+    for (const entry of accounts) {
+      const quota = entry.quotaRemaining === null ? "quota=n/a" : `quota=${entry.quotaRemaining}%`;
+      const cooldown = entry.cooldownUntil ? ` | cooldown until ${sanitizeText(entry.cooldownUntil, 64)} (${sanitizeText(entry.cooldownReason || "quota", 40)})` : "";
+      const creds = entry.credsOk === false ? " | creds=MISSING" : "";
+      lines.push(
+        `    - ${sanitizeText(entry.account, 64)} [${sanitizeText(entry.source, 16)}] status=${sanitizeText(entry.status, 16)} ${quota}${creds}${cooldown}`,
+      );
+    }
+    if (accounts.length === 0) lines.push("    (none discovered)");
+  }
+  return lines.join("\n");
+}
+
+/** Format the quota failover state with per-harness rotation/resume metadata. */
+export function formatFailoverOutput(health) {
+  const qf = health?.quotaFailover && typeof health.quotaFailover === "object" ? health.quotaFailover : null;
+  if (!health || health.ok !== true || !qf) {
+    return `[personal-pin] OFFLINE on 127.0.0.1:${health?.port ?? "?"}`;
+  }
+  const lines = [
+    `[personal-pin] Quota Failover: ${qf.enabled ? "ON" : "OFF"} (cooldown=${qf.cooldownMs ?? 0}ms, rotations=${qf.rotations ?? 0})`,
+  ];
+  if (qf.lastRotationAt) {
+    lines.push(
+      `  Last rotation: ${sanitizeText(qf.lastHarness || "?", 16)} ${sanitizeText(qf.lastFrom || "?", 64)} -> ${sanitizeText(qf.lastTo || "?", 64)} (${sanitizeText(qf.lastReason || "?", 64)}) at ${sanitizeText(qf.lastRotationAt, 64)}`,
+    );
+  }
+  for (const harness of HARNESS_IDS) {
+    const pool = qf.harnesses?.[harness];
+    if (!pool) continue;
+    const cooling = (pool.accounts || []).filter((a) => a.status === "cooldown").length;
+    lines.push(
+      `  ${harness}: active=${sanitizeText(pool.activeAccount || "-", 64)} previous=${sanitizeText(pool.previousAccount || "-", 64)} rotations=${pool.rotations ?? 0} cooldowns=${cooling} resume="${sanitizeText(pool.resumeHint || "", 80)}"`,
+    );
+  }
+  return lines.join("\n");
+}
+
 function formatModeUsage(currentMode, email, account) {
   const safeAccount = sanitizeText(account || "default", 64);
   const safeEmail = sanitizeText(email || "", 254);
@@ -5602,7 +6412,7 @@ function formatModeUsage(currentMode, email, account) {
     `  4. read-only: ${ARTIFACT_MODE_META["read-only"].summary}`,
     `  5. block: ${ARTIFACT_MODE_META.block.summary}`,
     `  6. off: ${ARTIFACT_MODE_META.off.summary}`,
-    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | read-only | block | off | mode <mode> | status | setup | models | ensure | restart | json | trust-ca | --help]",
+    "Usage: personal-pin [all-to-one | all-to-all | one-to-one | read-only | block | off | mode <mode> | status | setup | models | accounts | failover | ensure | restart | json | trust-ca | --help]",
   ].join("\n");
 }
 
@@ -5619,6 +6429,8 @@ function formatHelp() {
     "  personal-pin restart [--json]    Gracefully restart the verified local proxy daemon",
     "  personal-pin status [--json]     Show daemon status, counters, credentials, and CA trust state",
     "  personal-pin json                Ensure daemon is running and print health JSON",
+    "  personal-pin accounts [--json]   List multi-harness account connections (never exposes secrets)",
+    "  personal-pin failover [--json]   Show quota failover state, rotations, and resume hints",
     "  personal-pin models [options]    List custom endpoint models or sync/clear Claude /model picker options",
     "  personal-pin trust-ca [--json]   Ensure local CA exists and show Node/OS trust setup instructions",
     "  personal-pin serve               Run the proxy daemon in the foreground",
@@ -5644,6 +6456,10 @@ function formatHelp() {
     "  --inference-auth-header <hdr>   Auth header for custom inference: x-api-key (default) or bearer",
     "  --inference-api-key-env <name>  Env var name holding custom inference API key (default: PERSONAL_PIN_INFERENCE_API_KEY)",
     "  --inference-api-key-file <path> Optional 0600 file containing custom inference API key",
+    "  --quota-failover [0|1]           Rotate inference across pooled accounts on quota/rate-limit (default: off)",
+    "  --no-quota-failover              Disable quota failover explicitly",
+    "  --quota-failover-cooldown-ms <n> Default per-account cooldown after quota exhaustion (default: 300000)",
+    "  --harness-accounts <spec>        Register a connection (harness:account=/abs/creds/path); repeatable",
     "  --sync                          Sync discovered/specified custom models into Claude settings.json (models)",
     "  --clear                         Remove personal-pin custom model rows from Claude settings.json (models)",
     "  --replace                       Set modelPicker.replaceBuiltInOptions=true when syncing (models --sync)",
@@ -5665,6 +6481,10 @@ function formatHelp() {
     "  PERSONAL_PIN_INFERENCE_API_KEY_FILE   Optional 0600 file path holding custom inference API key",
     "  PERSONAL_PIN_INFERENCE_API_KEY        Default env var holding custom inference API key (never persisted)",
     "  PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE  Set to 1 to allow RFC1918/ULA HTTPS custom inference endpoints",
+    "  PERSONAL_PIN_QUOTA_FAILOVER       Set to 1 to enable automatic inference quota failover (default: off)",
+    "  PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS  Default failover cooldown in ms (default: 300000)",
+    "  PERSONAL_PIN_ACCOUNTS_ROOT        ai-harness accounts root (<root>/<harness>/<account>)",
+    "  PERSONAL_PIN_HARNESS_ACCOUNTS     Comma-separated harness:account=/abs/creds/path connections",
     "  PERSONAL_PIN_UPSTREAM_CA_CERT         Optional custom CA certificate path",
     "  PERSONAL_PIN_UPSTREAM_CA_KEY          Optional custom CA private key path",
     "  NODE_EXTRA_CA_CERTS                   Set to the CA certificate path so Node.js/Claude Code trusts the standalone proxy CA",
@@ -7282,6 +8102,49 @@ if (isMainEntry()) {
     try {
       const health = mergeCallerCaTrust(await ensureRunning(cfg, false));
       process.stdout.write(`${JSON.stringify(health, null, 2)}\n`);
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "accounts") {
+    try {
+      const health = mergeCallerCaTrust(await ensureRunning(cfg, false));
+      const snapshot = (await queryAccountsSnapshot(cfg.port)) || {
+        ok: true,
+        port: health?.port,
+        quotaFailover: health?.quotaFailover ?? null,
+      };
+      if (cfg.json) {
+        const qf = snapshot.quotaFailover && typeof snapshot.quotaFailover === "object" ? snapshot.quotaFailover : null;
+        const wanted = cfg.harnessFilter;
+        const harnesses = {};
+        for (const harness of HARNESS_IDS) {
+          if (wanted && harness !== wanted) continue;
+          harnesses[harness] = qf?.harnesses?.[harness] ?? null;
+        }
+        process.stdout.write(
+          `${JSON.stringify({ ok: true, port: snapshot.port, enabled: Boolean(qf?.enabled), harnesses }, null, 2)}\n`,
+        );
+      } else {
+        process.stdout.write(`${formatAccountsOutput({ ok: true, port: snapshot.port, quotaFailover: snapshot.quotaFailover }, cfg.harnessFilter)}\n`);
+      }
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "failover") {
+    try {
+      const health = mergeCallerCaTrust(await ensureRunning(cfg, false));
+      const snapshot = (await queryAccountsSnapshot(cfg.port)) || {
+        ok: true,
+        port: health?.port,
+        quotaFailover: health?.quotaFailover ?? null,
+      };
+      if (cfg.json) {
+        process.stdout.write(`${JSON.stringify({ ok: true, port: snapshot.port, quotaFailover: snapshot.quotaFailover ?? null }, null, 2)}\n`);
+      } else {
+        process.stdout.write(`${formatFailoverOutput({ ok: true, port: snapshot.port, quotaFailover: snapshot.quotaFailover })}\n`);
+      }
     } catch (err) {
       process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
       process.exit(1);

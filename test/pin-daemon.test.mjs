@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
   chmodSync,
   existsSync,
@@ -19,7 +20,7 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
@@ -33,14 +34,20 @@ import {
   createAuthStore,
   createPinServer,
   credsPathForAccount,
+  DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS,
+  detectQuotaExhaustion,
   discoverClaudeAccounts,
+  discoverHarnessAccounts,
   ensureLeafCertForHost,
   ensureLocalCa,
   ensureRunning,
   extractFallbackModelsFromSpec,
   fetchCustomModels,
+  formatAccountsOutput,
+  formatFailoverOutput,
   formatSetupPrintOutput,
   formatStatus,
+  HARNESS_IDS,
   isAllowedInReadOnlyArtifactRpcBody,
   isArtifactsMcpRpcPath,
   isBlockedConnectTarget,
@@ -55,13 +62,20 @@ import {
   loadPersistedConfig,
   mergeCallerCaTrust,
   normalizeArtifactMode,
+  normalizeHarnessId,
   parseArgs,
+  parseHarnessConnections,
+  parseHarnessConnectionSpec,
   parseHostPort,
   parseInferenceEndpoint,
   parseModelsListResponse,
+  parseRetryAfterMs,
   postConfigUpdate,
   probeDaemonHealth,
+  queryAccountsSnapshot,
+  readHarnessQuotaUsage,
   readMacOsKeychainCreds,
+  resolveAccountsRoot,
   resolveEffectiveArtifactMode,
   resolveInferenceModel,
   resolveSafeSettingsPath,
@@ -2903,6 +2917,8 @@ test("hooks/register.ts validates userConfig, passes explicit --artifact-mode/--
     "1",
     "--pin-rc",
     "1",
+    "--quota-failover",
+    "0",
     "--artifact-mode",
     "all-to-one",
   ]);
@@ -6172,6 +6188,8 @@ test("hooks/register.ts custom inference flag forwarding, /rc conflict warning, 
     "1",
     "--pin-rc",
     "1",
+    "--quota-failover",
+    "0",
     "--inference-url",
     "https://api.kimi.com/coding",
     "--inference-model",
@@ -6434,4 +6452,926 @@ test("security hardening: NAT64/mapped-IPv6 SSRF, --settings HOME/symlink contai
   );
   const badStore = createAuthStore({ credsPath: badCredsPath, claudeJsonPath: join(tmpDir, "none.json") });
   assert.equal(await badStore.getPinnedAuth("default"), null);
+});
+
+test("quota failover helpers: normalizeHarnessId, retry-after parsing, and quota exhaustion detection", () => {
+  assert.deepEqual(HARNESS_IDS, ["claude", "codex", "kimi", "agy"]);
+  assert.equal(normalizeHarnessId("claude"), "claude");
+  assert.equal(normalizeHarnessId("codex"), "codex");
+  assert.equal(normalizeHarnessId("kimi"), "kimi");
+  assert.equal(normalizeHarnessId("agy"), "agy");
+  assert.equal(normalizeHarnessId("antigravity"), "agy");
+  assert.equal(normalizeHarnessId("ANTIGRAVITY"), "agy");
+  assert.equal(normalizeHarnessId("Agy"), "agy");
+  assert.equal(normalizeHarnessId("opencode"), null);
+  assert.equal(normalizeHarnessId(""), null);
+  assert.equal(normalizeHarnessId(42), null);
+
+  const now = Date.now();
+  assert.equal(parseRetryAfterMs("30", now), 30_000);
+  assert.equal(parseRetryAfterMs("0", now), null);
+  assert.equal(parseRetryAfterMs("-5", now), null);
+  assert.equal(parseRetryAfterMs("abc", now), null);
+  assert.equal(parseRetryAfterMs(new Date(now + 60_000).toUTCString(), now) !== null, true);
+  assert.equal(parseRetryAfterMs(new Date(now - 60_000).toUTCString(), now), null);
+
+  // HTTP 429 always signals quota, with or without a parseable body.
+  assert.deepEqual(detectQuotaExhaustion(429, {}, Buffer.alloc(0)), { hit: true, reason: "http_429", retryAfterMs: null });
+  assert.equal(
+    detectQuotaExhaustion(429, { "retry-after": "45" }, Buffer.from(JSON.stringify({ error: { type: "rate_limit" } }))).retryAfterMs,
+    45_000,
+  );
+  // Error body types: rate_limit / quota_exceeded / usage_limit (both envelope shapes).
+  assert.equal(detectQuotaExhaustion(400, {}, Buffer.from(JSON.stringify({ error: { type: "rate_limit" } }))).hit, true);
+  assert.equal(detectQuotaExhaustion(403, {}, Buffer.from(JSON.stringify({ error: { type: "quota_exceeded" } }))).reason, "error_quota_exceeded");
+  assert.equal(detectQuotaExhaustion(401, {}, Buffer.from(JSON.stringify({ error: { error: { type: "usage_limit" } } }))).reason, "error_usage_limit");
+  assert.equal(detectQuotaExhaustion(400, {}, Buffer.from(JSON.stringify({ type: "rate_limit" }))).hit, true);
+  // Relative retry hint inside the error message.
+  assert.equal(
+    detectQuotaExhaustion(429, {}, Buffer.from(JSON.stringify({ error: { type: "usage_limit", message: "Usage limit reached, retry after: 5 minutes" } }))).retryAfterMs,
+    300_000,
+  );
+  // Rate-limit headers reporting 100% usage.
+  assert.equal(detectQuotaExhaustion(200, { "x-ratelimit-unified-used-percentage": "100" }, null).hit, true);
+  assert.equal(detectQuotaExhaustion(200, { "anthropic-ratelimit-unified-5h-used": "100" }, null).reason, "ratelimit_headers");
+  // No signal cases.
+  assert.equal(detectQuotaExhaustion(200, {}, Buffer.from("{}")).hit, false);
+  assert.equal(detectQuotaExhaustion(500, {}, Buffer.from(JSON.stringify({ error: { type: "api_error" } }))).hit, false);
+  assert.equal(detectQuotaExhaustion(400, {}, Buffer.from(JSON.stringify({ error: { type: "authentication_error" } }))).hit, false);
+  assert.equal(detectQuotaExhaustion(429.5, {}, null).hit, true);
+
+  assert.equal(DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS, 300_000);
+});
+
+test("quota failover discovery: harness accounts in ai-harness layout, symlink/traversal rejection, and connection specs", (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-harness-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const root = join(tmpDir, "accounts-root");
+  mkdirSync(root, { recursive: true });
+
+  const mkAccount = (dir, credRel) => {
+    const acctDir = join(root, dir);
+    mkdirSync(join(acctDir, ...credRel.split("/").slice(0, -1).filter(Boolean)), { recursive: true });
+    const creds = join(acctDir, credRel);
+    writeFileSync(creds, JSON.stringify({ token: `tok-${dir.replace(/\//g, "-")}` }), { mode: 0o600 });
+    return acctDir;
+  };
+  mkAccount("claude/personal", ".credentials.json");
+  mkAccount("claude/work", ".credentials.json");
+  mkAccount("codex/main", "auth.json");
+  mkAccount("kimi/dev", "credentials/kimi-code.json");
+  mkAccount("antigravity/main", ".gemini/antigravity-oauth-token");
+  // Same account name in different harnesses must not collide.
+  mkdirSync(join(root, "claude", "empty-claude"), { recursive: true });
+  symlinkSync(mkAccount("claude/real-target", ".credentials.json"), join(root, "claude", "linked"));
+  mkdirSync(join(root, "claude", "bad..name"), { recursive: true });
+  writeFileSync(join(root, "claude", "bad..name", ".credentials.json"), "{}", { mode: 0o600 });
+  // Literal 'agy' directory is NOT the ai-harness layout (canonical dir is 'antigravity').
+  mkdirSync(join(root, "agy", "stray"), { recursive: true });
+  writeFileSync(join(root, "agy", "stray", ".credentials.json"), "{}", { mode: 0o600 });
+
+  assert.deepEqual(
+    discoverHarnessAccounts("claude", root).map((a) => a.account).sort(),
+    ["personal", "real-target", "work"],
+  );
+  assert.deepEqual(
+    discoverHarnessAccounts("codex", root).map((a) => a.account),
+    ["main"],
+  );
+  assert.deepEqual(
+    discoverHarnessAccounts("kimi", root).map((a) => a.account),
+    ["dev"],
+  );
+  // 'agy' and 'antigravity' are synonyms and both read <root>/antigravity/.
+  assert.deepEqual(discoverHarnessAccounts("agy", root).map((a) => a.account), ["main"]);
+  assert.deepEqual(discoverHarnessAccounts("antigravity", root).map((a) => a.account), ["main"]);
+  assert.deepEqual(discoverHarnessAccounts("bogus", root), []);
+
+  // Connection spec parsing: harness:account=/abs/path with alias support and strict validation.
+  assert.deepEqual(parseHarnessConnectionSpec("claude:work=/tmp/creds.json"), {
+    harness: "claude",
+    account: "work",
+    credsPath: resolve("/tmp/creds.json"),
+  });
+  assert.deepEqual(parseHarnessConnectionSpec("antigravity:pers=/tmp/a token.json").harness, "agy");
+  assert.deepEqual(
+    parseHarnessConnections("claude:a=/tmp/a.json, agy:b=/tmp/b.json,claude:a=/tmp/a.json").map((c) => `${c.harness}:${c.account}`),
+    ["claude:a", "agy:b"],
+  );
+  for (const bad of [
+    "claude=/tmp/x.json",
+    "claude:=/tmp/x.json",
+    "claude:a",
+    "claude:a=relative/path.json",
+    "claude:a=~/x.json",
+    "unknown:a=/tmp/x.json",
+    "claude:../evil=/tmp/x.json",
+    "claude:a=/tmp/x.json\x1b[0m",
+    "",
+    "claude:a=/tmp/x.json,",
+  ]) {
+    if (bad === "claude:a=/tmp/x.json,") {
+      assert.deepEqual(parseHarnessConnections(bad).length, 1);
+      continue;
+    }
+    assert.throws(() => parseHarnessConnectionSpec(bad), undefined, `Expected rejection for ${JSON.stringify(bad)}`);
+  }
+});
+
+test("quota store: ai-harness-compatible quota-usage files drive the 100% local quota check", (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-quota-store-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+  const root = join(tmpDir, "root");
+  const quotaDir = join(root, "quota-usage");
+  mkdirSync(quotaDir, { recursive: true });
+
+  const now = Date.now();
+  const writeUsage = (harness, account, windows) => {
+    const key = `${normalizeHarnessId(harness) === "agy" ? "antigravity" : normalizeHarnessId(harness)}@${account}`;
+    const file = join(quotaDir, `${createHash("sha256").update(key).digest("hex")}.json`);
+    writeFileSync(file, JSON.stringify({ observedAt: now, windows }), { mode: 0o600 });
+    return file;
+  };
+
+  writeUsage("claude", "personal", [{ id: "5h", used: 100, resetsAt: now + 3_600_000 }]);
+  assert.deepEqual(readHarnessQuotaUsage(root, "claude", "personal", now), { observedAt: now, remaining: 0 });
+  // antigravity dir + agy alias share the same key space.
+  writeUsage("antigravity", "main", [{ used: 42, resetsAt: now + 3_600_000 }]);
+  assert.equal(readHarnessQuotaUsage(root, "agy", "main", now).remaining, 58);
+  // Stale observations and expired windows are ignored.
+  const codexFile = writeUsage("codex", "main", [{ used: 100, resetsAt: now + 3_600_000 }]);
+  const stale = JSON.parse(readFileSync(codexFile, "utf8"));
+  stale.observedAt = now - 16 * 60_000;
+  writeFileSync(codexFile, JSON.stringify(stale), { mode: 0o600 });
+  assert.equal(readHarnessQuotaUsage(root, "codex", "main", now), null);
+  writeUsage("kimi", "dev", [{ used: 100, resetsAt: now - 1000 }]);
+  assert.equal(readHarnessQuotaUsage(root, "kimi", "dev", now), null);
+  // Missing file and symlinked files return null.
+  assert.equal(readHarnessQuotaUsage(root, "claude", "ghost", now), null);
+  const symTarget = writeUsage("claude", "sym", [{ used: 10, resetsAt: now + 1000 }]);
+  const symKey = `claude@linked`;
+  const symFile = join(quotaDir, `${createHash("sha256").update(symKey).digest("hex")}.json`);
+  symlinkSync(symTarget, symFile);
+  assert.equal(readHarnessQuotaUsage(root, "claude", "linked", now), null);
+});
+
+test("parseArgs and config.json persistence cover quota failover flags, env vars, and cooldown validation", (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-qf-cfg-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const defaults = parseArgs(["node", "pin-daemon.mjs", "status"], {});
+  assert.equal(defaults.quotaFailover, false);
+  assert.equal(defaults.quotaFailoverExplicit, false);
+  assert.equal(defaults.quotaFailoverCooldownMs, 300_000);
+  assert.deepEqual(defaults.harnessAccounts, []);
+
+  assert.equal(parseArgs(["node", "pin-daemon.mjs", "ensure", "--quota-failover"], {}).quotaFailover, true);
+  assert.equal(parseArgs(["node", "pin-daemon.mjs", "ensure", "--quota-failover", "1"], {}).quotaFailover, true);
+  assert.equal(parseArgs(["node", "pin-daemon.mjs", "ensure", "--quota-failover", "0"], {}).quotaFailover, false);
+  assert.equal(
+    parseArgs(["node", "pin-daemon.mjs", "ensure", "--no-quota-failover"], { PERSONAL_PIN_QUOTA_FAILOVER: "1" }).quotaFailover,
+    false,
+  );
+  const envOn = parseArgs(["node", "pin-daemon.mjs", "ensure"], { PERSONAL_PIN_QUOTA_FAILOVER: "1" });
+  assert.equal(envOn.quotaFailover, true);
+  assert.equal(envOn.quotaFailoverExplicit, true);
+
+  const cd = parseArgs(["node", "pin-daemon.mjs", "ensure", "--quota-failover-cooldown-ms", "45000"], {});
+  assert.equal(cd.quotaFailoverCooldownMs, 45_000);
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "ensure", "--quota-failover-cooldown-ms", "500"], {}),
+    /Invalid --quota-failover-cooldown-ms/,
+  );
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "ensure"], { PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS: "nope" }),
+    /PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS/,
+  );
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "ensure", "--harness-accounts", "claude:../evil=/tmp/x.json"], {}),
+    /Invalid harness connection/,
+  );
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "status", "--harness", "agy"], {}),
+    /only valid with "accounts" or "failover"/,
+  );
+
+  // config.json round-trip: quotaFailover + cooldown persisted, secrets never written.
+  const configFile = join(tmpDir, "config.json");
+  savePersistedConfig({ artifactMode: "all-to-one", account: "default", email: "", quotaFailover: true, quotaFailoverCooldownMs: 12_345 }, configFile);
+  const loaded = loadPersistedConfig(configFile);
+  assert.equal(loaded.quotaFailover, true);
+  assert.equal(loaded.quotaFailoverCooldownMs, 12_345);
+  const rawSaved = readFileSync(configFile, "utf8");
+  assert.match(rawSaved, /"quotaFailover": true/);
+  assert.doesNotMatch(rawSaved, /accessToken|refreshToken|sk-/);
+  // Backward compatibility: legacy config files without the new fields load as disabled.
+  const legacyFile = join(tmpDir, "legacy.json");
+  writeFileSync(legacyFile, JSON.stringify({ artifactMode: "all-to-one", account: "default" }), { mode: 0o600 });
+  const legacy = loadPersistedConfig(legacyFile);
+  assert.equal(legacy.quotaFailover, undefined);
+  assert.equal(legacy.quotaFailoverCooldownMs, undefined);
+});
+
+test("end-to-end quota failover: 429 rotation, transparent retry, header hygiene, cooldown expiry, all-exhausted, and flag-off compat", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-failover-e2e-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  const personalDir = join(accountsRoot, "claude", "personal");
+  const workDir = join(accountsRoot, "claude", "work");
+  mkdirSync(personalDir, { recursive: true });
+  mkdirSync(workDir, { recursive: true });
+
+  const futureExp = Date.now() + 8 * 3600 * 1000;
+  writeCredsAtomic(join(personalDir, ".credentials.json"), {
+    accessToken: "tok-personal",
+    expiresAt: futureExp,
+    organizationUuid: "org-personal",
+  });
+  writeCredsAtomic(join(workDir, ".credentials.json"), {
+    accessToken: "tok-work",
+    expiresAt: futureExp,
+    organizationUuid: "org-work",
+  });
+  const emptyLegacyDir = join(tmpDir, "legacy-claude-accounts");
+  mkdirSync(emptyLegacyDir, { recursive: true });
+  const aiHarnessCredsPath = (acct) => join(accountsRoot, "claude", acct, ".credentials.json");
+
+  const captured = [];
+  let mode = "personal_429_then_work_ok";
+  const upstreamServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const entry = {
+        url: req.url,
+        method: req.method,
+        authorization: req.headers.authorization,
+        orgUuid: req.headers["x-organization-uuid"],
+        device: req.headers["x-trusted-device-token"],
+        cookie: req.headers.cookie,
+        body: Buffer.concat(chunks).toString("utf8"),
+      };
+      captured.push(entry);
+      const respond429 = (retryAfter, type = "rate_limit") => {
+        const headers = { "Content-Type": "application/json" };
+        if (retryAfter !== null) headers["retry-after"] = String(retryAfter);
+        res.writeHead(429, headers);
+        res.end(JSON.stringify({ error: { type, message: "quota exhausted" } }));
+      };
+
+      if (entry.url !== "/v1/messages") {
+        // RC + artifacts endpoints must stay pinned to the pinned account.
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, authSeen: entry.authorization, orgSeen: entry.orgUuid }));
+        return;
+      }
+
+      if (mode === "all_429") {
+        respond429(null, "usage_limit");
+        return;
+      }
+      if (entry.authorization === "Bearer tok-personal") {
+        respond429(1); // 1s cooldown via Retry-After
+        return;
+      }
+      if (entry.authorization === "Bearer tok-work") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true, authSeen: entry.authorization, orgSeen: entry.orgUuid }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, authSeen: entry.authorization }));
+    });
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+  t.after(() => {
+    upstreamServer.closeAllConnections?.();
+    return new Promise((resolve) => upstreamServer.close(resolve));
+  });
+
+  const server = await createPinServer(
+    {
+      account: "personal",
+      email: "pin@example.invalid",
+      port: 0,
+      pinArtifacts: true,
+      pinRc: true,
+      upstreamDirect: true,
+      quotaFailover: true,
+      quotaFailoverCooldownMs: 60_000,
+    },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      accountsRoot,
+      credsPath: aiHarnessCredsPath,
+      accountsBaseDir: emptyLegacyDir,
+      defaultCredsPath: join(tmpDir, "missing-default-creds.json"),
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "mcp-proxy.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  assert.equal(server.healthSnapshot().quotaFailover.enabled, true);
+  assert.deepEqual(
+    server.healthSnapshot().quotaFailover.harnesses.claude.accounts.map((a) => `${a.account}:${a.source}:${a.status}`).sort(),
+    ["personal:pinned:active", "work:discovered:active"],
+  );
+
+  const chatBody = JSON.stringify({ model: "claude-sonnet-4-6", messages: [{ role: "user", content: "quota failover e2e" }] });
+
+  // 1. Session token (personal account) hits 429 -> transparent retry on work account, body intact,
+  //    cross-account headers rewritten safely.
+  const before1 = captured.length;
+  const resp1 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: {
+      Authorization: "Bearer tok-personal",
+      "X-Organization-Uuid": "org-personal",
+      "X-Trusted-Device-Token": "dev-personal",
+      Cookie: "session=secret-cookie",
+      "Content-Type": "application/json",
+    },
+    body: chatBody,
+  });
+  assert.equal(resp1.statusCode, 200);
+  const reqs1 = captured.slice(before1);
+  assert.equal(reqs1.length, 2);
+  assert.equal(reqs1[0].authorization, "Bearer tok-personal");
+  assert.equal(reqs1[1].authorization, "Bearer tok-work");
+  assert.equal(reqs1[1].orgUuid, "org-work");
+  assert.equal(reqs1[1].device, undefined);
+  assert.equal(reqs1[1].cookie, undefined);
+  assert.equal(reqs1[1].body, chatBody);
+  assert.equal(JSON.parse(resp1.body).authSeen, "Bearer tok-work");
+
+  // Rotation metadata exposed on the control plane.
+  let snap = server.healthSnapshot();
+  assert.equal(snap.quotaFailover.rotations, 1);
+  assert.equal(snap.quotaFailover.lastFrom, "personal");
+  assert.equal(snap.quotaFailover.lastTo, "work");
+  assert.equal(snap.quotaFailover.lastHarness, "claude");
+  assert.equal(snap.quotaFailover.harnesses.claude.activeAccount, "work");
+  assert.equal(snap.quotaFailover.harnesses.claude.previousAccount, "personal");
+  assert.equal(snap.quotaFailover.harnesses.claude.resumeHint, "claude --resume");
+  const personalEntry = snap.quotaFailover.harnesses.claude.accounts.find((a) => a.account === "personal");
+  assert.equal(personalEntry.status, "cooldown");
+  assert.ok(personalEntry.cooldownUntil);
+  // Sanitization: no token material anywhere in the health JSON.
+  const snapStr = JSON.stringify(snap);
+  assert.equal(snapStr.includes("tok-personal"), false);
+  assert.equal(snapStr.includes("tok-work"), false);
+
+  // 2. Immediate second request: personal is in cooldown -> proactively skipped, single upstream hit.
+  const before2 = captured.length;
+  const resp2 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: chatBody,
+  });
+  assert.equal(resp2.statusCode, 200);
+  const reqs2 = captured.slice(before2);
+  assert.equal(reqs2.length, 1);
+  assert.equal(reqs2[0].authorization, "Bearer tok-work");
+  assert.equal(JSON.stringify(snap).match(/"rotations":1/) !== null, true);
+
+  // 3. Artifacts and Remote Control remain strictly pinned even while personal is in cooldown.
+  const rcResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/environments/bridge",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(rcResp.statusCode, 200);
+  assert.equal(JSON.parse(rcResp.body).authSeen, "Bearer tok-personal");
+  const artResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/api/frame/deploy/direct",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(artResp.statusCode, 200);
+  assert.equal(JSON.parse(artResp.body).authSeen, "Bearer tok-personal");
+
+  // 4. Cooldown expiry (Retry-After was 1s): personal is eligible again and rotation repeats.
+  await new Promise((r) => setTimeout(r, 1200));
+  const before4 = captured.length;
+  const resp4 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: chatBody,
+  });
+  assert.equal(resp4.statusCode, 200);
+  const reqs4 = captured.slice(before4);
+  assert.equal(reqs4.length, 2);
+  assert.equal(reqs4[0].authorization, "Bearer tok-personal");
+  assert.equal(reqs4[1].authorization, "Bearer tok-work");
+  snap = server.healthSnapshot();
+  assert.equal(snap.quotaFailover.rotations, 1, "serving account did not change; no new rotation");
+  assert.equal(snap.quotaFailover.harnesses.claude.activeAccount, "work");
+
+  // 5. All accounts exhausted -> last 429 is returned transparently, each account tried at most once.
+  await new Promise((r) => setTimeout(r, 1200)); // let personal's 1s Retry-After cooldown expire
+  mode = "all_429";
+  const before5 = captured.length;
+  const resp5 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: chatBody,
+  });
+  assert.equal(resp5.statusCode, 429);
+  assert.deepEqual(JSON.parse(resp5.body), { error: { type: "usage_limit", message: "quota exhausted" } });
+  const reqs5 = captured.slice(before5);
+  assert.equal(reqs5.length, 2);
+  assert.deepEqual([...new Set(reqs5.map((r) => r.authorization))].sort(), ["Bearer tok-personal", "Bearer tok-work"]);
+  // status line + formatting helpers never leak tokens and show rotation metadata
+  const statusText = formatStatus(server.healthSnapshot(), { port: server.port });
+  assert.match(statusText, /Quota Failover: ON/);
+  assert.equal(statusText.includes("tok-personal"), false);
+  const daemonLog = readFileSync(join(tmpDir, "daemon.log"), "utf8");
+  assert.equal(daemonLog.includes("tok-personal"), false, "daemon log must never contain token material");
+  assert.equal(daemonLog.includes("tok-work"), false, "daemon log must never contain token material");
+
+  // 6. Backward compatibility: flag OFF passes 429 straight through with zero rotation.
+  const offServer = await createPinServer(
+    {
+      account: "personal",
+      email: "",
+      port: 0,
+      pinArtifacts: true,
+      pinRc: true,
+      upstreamDirect: true,
+      quotaFailover: false,
+    },
+    {
+      certDir: join(tmpDir, "certs-off"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      accountsRoot,
+      credsPath: aiHarnessCredsPath,
+      accountsBaseDir: emptyLegacyDir,
+      defaultCredsPath: join(tmpDir, "missing-default-creds.json"),
+      configFile: null,
+      logFile: join(tmpDir, "off.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => offServer.close());
+  assert.equal(offServer.healthSnapshot().quotaFailover.enabled, false);
+  const beforeOff = captured.length;
+  const offResp = await proxyHttpsRequest(offServer.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer tok-personal", "Content-Type": "application/json" },
+    body: chatBody,
+  });
+  assert.equal(offResp.statusCode, 429);
+  assert.equal(captured.length - beforeOff, 1);
+  assert.equal(offServer.healthSnapshot().quotaFailover.rotations, 0);
+  assert.equal(offServer.healthSnapshot().quotaFailover.harnesses.claude.activeAccount, null);
+});
+
+test("multi-harness: 4 harnesses discovered concurrently, 100% local quota pre-check, secret-free status, hot-reload, and CLI accounts/failover", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-multi-harness-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  const emptyLegacyDir = join(tmpDir, "legacy");
+  mkdirSync(emptyLegacyDir, { recursive: true });
+
+  const futureExp = Date.now() + 8 * 3600 * 1000;
+  const tokens = {
+    "claude/personal": "mh-tok-claude-personal",
+    "claude/work": "mh-tok-claude-work",
+    "codex/main": "mh-tok-codex-main",
+    "kimi/dev": "mh-tok-kimi-dev",
+    "antigravity/main": "mh-tok-agy-main",
+  };
+  const mk = (rel, credFile) => {
+    const dir = join(accountsRoot, rel);
+    mkdirSync(join(dir, ...credFile.split("/").slice(0, -1).filter(Boolean)), { recursive: true });
+    writeCredsAtomic(join(dir, credFile), { accessToken: tokens[rel], expiresAt: futureExp });
+    return dir;
+  };
+  mk("claude/personal", ".credentials.json");
+  mk("claude/work", ".credentials.json");
+  mk("codex/main", "auth.json");
+  mk("kimi/dev", "credentials/kimi-code.json");
+  mk("antigravity/main", ".gemini/antigravity-oauth-token");
+
+  // Local quota store marks claude@personal at 100% -> proactive skip before any upstream call.
+  const quotaDir = join(accountsRoot, "quota-usage");
+  mkdirSync(quotaDir, { recursive: true });
+  const personalKey = `claude@personal`;
+  writeFileSync(
+    join(quotaDir, `${createHash("sha256").update(personalKey).digest("hex")}.json`),
+    JSON.stringify({ observedAt: Date.now(), windows: [{ id: "5h", used: 100, resetsAt: Date.now() + 3_600_000 }] }),
+    { mode: 0o600 },
+  );
+
+  const captured = [];
+  const upstreamServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      captured.push({ url: req.url, authorization: req.headers.authorization });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, authSeen: req.headers.authorization }));
+    });
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+  t.after(() => {
+    upstreamServer.closeAllConnections?.();
+    return new Promise((resolve) => upstreamServer.close(resolve));
+  });
+
+  const server = await createPinServer(
+    {
+      account: "personal",
+      email: "",
+      port: 0,
+      pinArtifacts: true,
+      pinRc: true,
+      upstreamDirect: true,
+      quotaFailover: true,
+      quotaFailoverCooldownMs: 60_000,
+      harnessAccounts: [{ harness: "kimi", account: "extra", credsPath: join(tmpDir, "registered-kimi.json") }],
+    },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      accountsRoot,
+      credsPath: (acct) => join(accountsRoot, "claude", acct, ".credentials.json"),
+      accountsBaseDir: emptyLegacyDir,
+      defaultCredsPath: join(tmpDir, "missing-default.json"),
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  // 1. Pool lists all 4 harnesses with independent state; registered connection included; no secrets leaked.
+  const snap = server.healthSnapshot();
+  const qf = snap.quotaFailover;
+  assert.equal(qf.enabled, true);
+  assert.deepEqual(
+    qf.harnesses.claude.accounts.map((a) => `${a.account}:${a.source}:${a.status}`).sort(),
+    ["personal:pinned:cooldown", "work:discovered:active"],
+  );
+  assert.equal(qf.harnesses.codex.accounts[0].account, "main");
+  assert.equal(qf.harnesses.kimi.accounts.map((a) => a.account).sort().join(","), "dev,extra");
+  assert.equal(qf.harnesses.kimi.accounts.find((a) => a.account === "extra").source, "registered");
+  assert.equal(qf.harnesses.agy.accounts[0].account, "main");
+  assert.equal(qf.harnesses.agy.accounts[0].credsOk, true);
+  assert.equal(qf.harnesses.agy.resumeHint, "agy --resume");
+  assert.equal(qf.harnesses.codex.resumeHint, "codex exec resume");
+  const snapStr = JSON.stringify(snap);
+  for (const tok of Object.values(tokens)) assert.equal(snapStr.includes(tok), false, `token leaked: ${tok}`);
+  // accountsRoot env default resolution sanity.
+  assert.equal(resolveAccountsRoot({ HOME: "/tmp/x-home" }), join("/tmp/x-home", ".local", "share", "ai-harness", "accounts"));
+  assert.equal(resolveAccountsRoot({ HOME: "/tmp/x-home", PERSONAL_PIN_ACCOUNTS_ROOT: "/tmp/root" }), "/tmp/root");
+
+  // 2. 100% local quota pre-check: personal (the pinned + session account) is never hit upstream;
+  //    request rotates straight to work. kimi/codex/agy pools stay untouched (independent state).
+  const before2 = captured.length;
+  const resp2 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: `Bearer ${tokens["claude/personal"]}`, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-opus-4-6", messages: [] }),
+  });
+  assert.equal(resp2.statusCode, 200);
+  const reqs2 = captured.slice(before2);
+  assert.equal(reqs2.length, 1);
+  assert.equal(reqs2[0].authorization, `Bearer ${tokens["claude/work"]}`);
+  const snap2 = server.healthSnapshot().quotaFailover;
+  assert.equal(snap2.harnesses.claude.activeAccount, "work");
+  assert.equal(snap2.harnesses.claude.previousAccount, "personal");
+  assert.equal(snap2.harnesses.kimi.activeAccount, null);
+  assert.equal(snap2.harnesses.codex.rotations, 0);
+  assert.equal(snap2.harnesses.agy.rotations, 0);
+  assert.equal(snap2.lastReason, "quota_failover");
+
+  // 3. Concurrent requests rotate independently without tripping over each other.
+  const concurrent = await Promise.all(
+    Array.from({ length: 6 }, (_, idx) =>
+      proxyHttpsRequest(server.port, pki.caPem, {
+        method: "POST",
+        path: `/v1/messages?c=${idx}`,
+        headers: { Authorization: `Bearer ${tokens["claude/personal"]}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ model: "claude-sonnet-4-6", messages: [], idx }),
+      }),
+    ),
+  );
+  for (const r of concurrent) {
+    assert.equal(r.statusCode, 200);
+    assert.equal(JSON.parse(r.body).authSeen, `Bearer ${tokens["claude/work"]}`);
+  }
+
+  // 4. Hot-reload via authenticated POST /__personal_pin_config (disable + cooldown update + invalid).
+  const disableRes = await localHttpJson(server.port, "POST", "/__personal_pin_config", { quotaFailover: false }, {}, server.controlToken);
+  assert.equal(disableRes.statusCode, 200);
+  assert.equal(disableRes.json.quotaFailover.enabled, false);
+  const cdRes = await localHttpJson(
+    server.port,
+    "POST",
+    "/__personal_pin_config",
+    { quotaFailover: true, quotaFailoverCooldownMs: 9_999 },
+    {},
+    server.controlToken,
+  );
+  assert.equal(cdRes.statusCode, 200);
+  assert.equal(cdRes.json.quotaFailover.enabled, true);
+  assert.equal(cdRes.json.quotaFailover.cooldownMs, 9_999);
+  const invalidRes = await localHttpJson(server.port, "POST", "/__personal_pin_config", { quotaFailover: "yes" }, {}, server.controlToken);
+  assert.equal(invalidRes.statusCode, 400);
+  assert.equal(invalidRes.json.error, "invalid_quota_failover");
+  const invalidCd = await localHttpJson(server.port, "POST", "/__personal_pin_config", { quotaFailoverCooldownMs: 10 }, {}, server.controlToken);
+  assert.equal(invalidCd.statusCode, 400);
+  assert.equal(invalidCd.json.error, "invalid_quota_failover_cooldown_ms");
+
+  // 5. Dedicated accounts endpoint + formatting helpers stay secret-free.
+  const acctRes = await localHttpJson(server.port, "GET", "/__personal_pin_accounts", null, {}, server.controlToken);
+  assert.equal(acctRes.statusCode, 200);
+  assert.equal(acctRes.json.quotaFailover.harnesses.agy.accounts[0].account, "main");
+  assert.equal(JSON.stringify(acctRes.json).includes(tokens["antigravity/main"]), false);
+  assert.equal((await localHttpJson(server.port, "GET", "/__personal_pin_accounts")).statusCode, 401);
+  const acctText = formatAccountsOutput({ ok: true, port: server.port, quotaFailover: acctRes.json.quotaFailover });
+  assert.match(acctText, /claude: 2 connection\(s\)/);
+  assert.match(acctText, /kimi: 2 connection\(s\)/);
+  assert.match(acctText, /agy: 1 connection\(s\)/);
+  assert.equal(acctText.includes(tokens["kimi/dev"]), false);
+  const foText = formatFailoverOutput({ ok: true, port: server.port, quotaFailover: acctRes.json.quotaFailover });
+  assert.match(foText, /Quota Failover: ON \(cooldown=9999ms/);
+  assert.match(foText, /claude: active=work previous=personal/);
+  assert.match(foText, /resume="claude --resume"/);
+  const badHarnessText = formatAccountsOutput({ ok: true, port: server.port, quotaFailover: acctRes.json.quotaFailover }, "nope");
+  assert.match(badHarnessText, /Unknown harness/);
+
+  // 6. CLI end-to-end: real daemon lifecycle with accounts root env; accounts/failover/status --json.
+  const stateDir = join(tmpDir, "cli-state");
+  const cliPort = await getFreePort();
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const cliEnv = {
+    ...process.env,
+    PERSONAL_PIN_STATE_DIR: stateDir,
+    PERSONAL_PIN_ACCOUNTS_ROOT: accountsRoot,
+    PERSONAL_PIN_ACCOUNTS_DIR: emptyLegacyDir,
+    PERSONAL_PIN_QUOTA_FAILOVER: "1",
+  };
+  delete cliEnv.XDG_STATE_HOME;
+  let cliPid = null;
+  t.after(async () => {
+    if (cliPid) {
+      try {
+        process.kill(cliPid, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const probe = await probeDaemonHealth(cliPort, "", 150);
+        if (probe.status === "offline") break;
+      }
+    }
+  });
+  const ensureRes = spawnSync(process.execPath, [daemonScript, "ensure", "--json", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(ensureRes.status, 0, ensureRes.stderr);
+  const ensureHealth = JSON.parse(ensureRes.stdout);
+  cliPid = ensureHealth.pid;
+  assert.equal(ensureHealth.ok, true);
+  assert.equal(ensureHealth.quotaFailover.enabled, true);
+  // Default-pinned account "default" has no creds in the ai-harness root here, but discovery still lists real dirs.
+  assert.equal(ensureHealth.quotaFailover.harnesses.codex.accounts[0].account, "main");
+  assert.equal(ensureHealth.quotaFailover.harnesses.agy.accounts[0].account, "main");
+
+  const acctJsonRes = spawnSync(
+    process.execPath,
+    [daemonScript, "accounts", "--harness", "antigravity", "--json", "--port", String(cliPort)],
+    { encoding: "utf8", env: cliEnv },
+  );
+  assert.equal(acctJsonRes.status, 0, acctJsonRes.stderr);
+  const acctJson = JSON.parse(acctJsonRes.stdout);
+  assert.equal(acctJson.ok, true);
+  assert.deepEqual(Object.keys(acctJson.harnesses), ["agy"]);
+  assert.equal(acctJson.harnesses.agy.accounts[0].account, "main");
+
+  const acctTextRes = spawnSync(process.execPath, [daemonScript, "accounts", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(acctTextRes.status, 0);
+  assert.match(acctTextRes.stdout, /claude:/);
+  assert.match(acctTextRes.stdout, /codex:/);
+  assert.match(acctTextRes.stdout, /kimi:/);
+  assert.match(acctTextRes.stdout, /agy:/);
+  assert.equal(acctTextRes.stdout.includes("mh-tok-"), false);
+
+  const foJsonRes = spawnSync(process.execPath, [daemonScript, "failover", "--json", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(foJsonRes.status, 0, foJsonRes.stderr);
+  const foJson = JSON.parse(foJsonRes.stdout);
+  assert.equal(foJson.quotaFailover.enabled, true);
+  assert.equal(foJson.quotaFailover.harnesses.claude.resumeHint, "claude --resume");
+
+  const foTextRes = spawnSync(process.execPath, [daemonScript, "failover", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(foTextRes.status, 0);
+  assert.match(foTextRes.stdout, /Quota Failover: ON/);
+
+  // 7. ensureRunning hot-patches quotaFailover on a live daemon (no restart) and persists config.json.
+  const stateDir2 = join(tmpDir, "cli-state2");
+  const cliPort2 = await getFreePort();
+  const cliEnv2 = { ...cliEnv, PERSONAL_PIN_STATE_DIR: stateDir2 };
+  delete cliEnv2.PERSONAL_PIN_QUOTA_FAILOVER;
+  let cliPid2 = null;
+  t.after(async () => {
+    if (cliPid2) {
+      try {
+        process.kill(cliPid2, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const probe = await probeDaemonHealth(cliPort2, "", 150);
+        if (probe.status === "offline") break;
+      }
+    }
+  });
+  const ensureOff = spawnSync(process.execPath, [daemonScript, "ensure", "--json", "--port", String(cliPort2)], {
+    encoding: "utf8",
+    env: cliEnv2,
+  });
+  assert.equal(ensureOff.status, 0, ensureOff.stderr);
+  cliPid2 = ensureOff.stdout ? JSON.parse(ensureOff.stdout).pid : null;
+  assert.equal(JSON.parse(ensureOff.stdout).quotaFailover.enabled, false);
+  const ensureOn = spawnSync(
+    process.execPath,
+    [daemonScript, "ensure", "--json", "--quota-failover", "--port", String(cliPort2)],
+    { encoding: "utf8", env: cliEnv2 },
+  );
+  assert.equal(ensureOn.status, 0, ensureOn.stderr);
+  const ensureOnHealth = JSON.parse(ensureOn.stdout);
+  assert.equal(ensureOnHealth.pid, cliPid2, "quotaFailover must hot-patch without restart");
+  assert.equal(ensureOnHealth.quotaFailover.enabled, true);
+  const persisted = loadPersistedConfig(join(stateDir2, "config.json"));
+  assert.equal(persisted.quotaFailover, true);
+});
+
+test("hooks/register.ts quota failover: userConfig flag, lifecycle args, badge, and /personal-pin accounts|failover", async () => {
+  // 1. userConfig parsing: boolean flag validated, defaults off.
+  assert.equal(parsePluginConfig({ targetAccount: "default" }).quotaFailover, false);
+  assert.equal(parsePluginConfig({ targetAccount: "default", quotaFailover: true }).quotaFailover, true);
+  assert.equal(parsePluginConfig({ targetAccount: "default", quotaFailover: false }).quotaFailover, false);
+  assert.match(parsePluginConfig({ targetAccount: "default", quotaFailover: "yes" }).configError, /quotaFailover must be a boolean/);
+
+  // 2. Lifecycle args forward the flag (on and off) and the badge shows fo:on from live health.
+  const hOn = createHookHarness(
+    { targetAccount: "personal", targetEmail: "pin@example.com", proxyPort: 43118, quotaFailover: true },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({
+          ok: true,
+          caTrusted: true,
+          artifactMode: "all-to-one",
+          quotaFailover: { enabled: true, rotations: 1, harnesses: { claude: { activeAccount: "work" } } },
+        }),
+        stderr: "",
+      }),
+    },
+  );
+  await hOn.handlers.get("session.start")(hOn.$, {}, async () => ({}));
+  const onArgs = hOn.runCalls[0];
+  assert.equal(onArgs[onArgs.indexOf("--quota-failover") + 1], "1");
+  assert.equal(hOn.statuses.at(-1), "pin@example.com · all-to-one · fo:on");
+
+  const hOff = createHookHarness(
+    { targetAccount: "personal", proxyPort: 43118 },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: JSON.stringify({ ok: true, caTrusted: true, artifactMode: "all-to-one", quotaFailover: { enabled: false } }),
+        stderr: "",
+      }),
+    },
+  );
+  await hOff.handlers.get("session.start")(hOff.$, {}, async () => ({}));
+  const offArgs = hOff.runCalls[0];
+  assert.equal(offArgs[offArgs.indexOf("--quota-failover") + 1], "0");
+  assert.equal(hOff.statuses.at(-1), "personal · all-to-one");
+
+  // 3. Invalid quotaFailover config fails closed before running any daemon command.
+  const hBad = createHookHarness({ targetAccount: "default", quotaFailover: "on" });
+  await hBad.handlers.get("session.start")(hBad.$, {}, async () => ({}));
+  assert.equal(hBad.runCalls.length, 0);
+  assert.equal(hBad.statuses.at(-1), "inactive (/personal-pin status)");
+  const badOut = await hBad.handlers.get("command.run")(hBad.$, { args: "failover" });
+  assert.match(badOut.text, /Invalid plugin configuration/);
+
+  // 4. /personal-pin accounts & failover forward to the daemon with --port; --harness alias supported.
+  const hCmd = createHookHarness(
+    { targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 },
+    {
+      processRun: async () => ({
+        exitCode: 0,
+        stdout: "[personal-pin] Accounts (ai-harness root: /root)",
+        stderr: "",
+      }),
+    },
+  );
+  await hCmd.handlers.get("session.start")(hCmd.$, {}, async () => ({}));
+  const accountsOut = await hCmd.handlers.get("command.run")(hCmd.$, { args: "accounts" });
+  assert.match(accountsOut.text, /Accounts/);
+  assert.deepEqual(hCmd.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "accounts",
+    "--port",
+    "44118",
+  ]);
+  const accountsHarnessOut = await hCmd.handlers.get("command.run")(hCmd.$, { args: "accounts --harness antigravity" });
+  assert.match(accountsHarnessOut.text, /Accounts/);
+  assert.deepEqual(hCmd.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "accounts",
+    "--harness",
+    "antigravity",
+    "--port",
+    "44118",
+  ]);
+  const failoverOut = await hCmd.handlers.get("command.run")(hCmd.$, { args: "failover" });
+  assert.match(failoverOut.text, /Accounts/);
+  assert.deepEqual(hCmd.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "failover",
+    "--port",
+    "44118",
+  ]);
+  const badHarnessFlag = await hCmd.handlers.get("command.run")(hCmd.$, { args: "accounts --bogus" });
+  assert.match(badHarnessFlag.text, /Unsupported flag/);
+  assert.match(badHarnessFlag.text, /only --harness/);
+  const missingHarness = await hCmd.handlers.get("command.run")(hCmd.$, { args: "accounts --harness" });
+  assert.match(missingHarness.text, /Missing or invalid value for --harness/);
+  const extraHarness = await hCmd.handlers.get("command.run")(hCmd.$, { args: "accounts extra" });
+  assert.match(extraHarness.text, /Unexpected extra arguments/);
+  const extraFailover = await hCmd.handlers.get("command.run")(hCmd.$, { args: "failover extra" });
+  assert.match(extraFailover.text, /Unexpected extra arguments/);
+  // --harness is not allowed for failover inside chat.
+  const runsBeforeRejects = hCmd.runCalls.length;
+  const failoverHarness = await hCmd.handlers.get("command.run")(hCmd.$, { args: "failover --harness agy" });
+  assert.match(failoverHarness.text, /not allowed/);
+  assert.equal(hCmd.runCalls.length, runsBeforeRejects, "rejected commands must not spawn the daemon");
+
+  // 5. Command registration hint and usage include the new subcommands; badge never repeats the plugin name.
+  assert.match(hCmd.registeredCommands[0]?.argumentHint || "", /\baccounts\|failover\b/);
+  const helpOut = await hCmd.handlers.get("command.run")(hCmd.$, { args: "help" });
+  assert.match(helpOut.text, /accounts \[--harness <harness>\]/);
+  assert.match(helpOut.text, /failover\s+Show quota failover state/);
+  for (const pinRc of [true, false]) {
+    const badge = formatStatusBadge(
+      { ...parsePluginConfig({ targetAccount: "default", quotaFailover: true }), pinRemoteControl: pinRc },
+      "all-to-one",
+      { quotaFailover: { enabled: true } },
+    );
+    assert.doesNotMatch(badge, /^personal-pin:/);
+    assert.match(badge, /· fo:on$/);
+  }
+  const disabledBadge = formatStatusBadge(parsePluginConfig({ targetAccount: "default" }), "all-to-one", {
+    quotaFailover: { enabled: false },
+  });
+  assert.doesNotMatch(disabledBadge, /fo:on/);
 });
