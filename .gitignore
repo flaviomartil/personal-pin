@@ -2,3 +2,9 @@ node_modules/
 *.log
 .DS_Store
 .claude-plugin/types/
+
+# Local personal-pin YAML configs must never be committed (secrets/PII risk).
+config.yaml
+config.local.yaml
+*.local.yaml
+.personal-pin.yaml

@@ -52,9 +52,10 @@ Run these inside any Claude Code session:
 | `/personal-pin read-only` | Opt-in: keep Artifact reads working; block Artifact writes, shares, and `/v1/files` uploads locally (`HTTP 403`). |
 | `/personal-pin block` | Opt-in: block all Artifact reads, writes, shares, and `/v1/files` uploads locally (`HTTP 403`; `/rc` still pins if enabled). |
 | `/personal-pin off` | Pass-through Artifact routes on the active session account (keeps `/rc` pinned if enabled). |
-| `/personal-pin models` | List custom inference models or sync them to `/model` (`--sync`, `--clear`, `--replace`, `--models ...`). |
+| `/personal-pin models` | List the unified multi-harness model catalog or sync models to `/model` (`--sync`, `--clear`, `--replace`, `--models ...`). |
 | `/personal-pin accounts [--harness <harness>]` | List multi-harness account connections (`agy`, `kimi`, `claude`, `codex`) with quota/cooldown state — never exposes tokens or secrets. |
 | `/personal-pin failover` | Show quota failover state: rotations, active/previous account per harness, and resume hints. |
+| `/personal-pin sync-ai-harness [--accounts-root <dir>] [--dry-run]` | Discover logged-in harness accounts and update the local YAML config — never writes tokens or secrets. |
 | `/personal-pin setup` | Print non-mutating CA trust checks and copy-paste terminal `setup` commands. |
 | `/personal-pin restart` | Restart the daemon with current `userConfig` and enable proxy routing when CA is trusted. |
 | `rc` *(or `/rc`)* | Type `rc` alone in chat (or `/personal-pin rc` / `/rc`) to launch Remote Control on `targetAccount`. |
@@ -127,7 +128,7 @@ Claude Code hides Remote Control (`/rc`) whenever `ANTHROPIC_BASE_URL`, `ANTHROP
 ### Showing Custom Models in Claude Code's `/model` Picker
 
 - **Automatic single-model entry:** When custom inference is active with an unambiguous default model (a single `inferenceModel` without `=`, or a `default=...` entry in a tier map), `hooks/register.ts` sets `ANTHROPIC_CUSTOM_MODEL_OPTION`, `ANTHROPIC_CUSTOM_MODEL_OPTION_NAME`, and `ANTHROPIC_CUSTOM_MODEL_OPTION_DESCRIPTION` for the session (only when `ANTHROPIC_CUSTOM_MODEL_OPTION` is unset) so the custom model appears directly in `/model`. When custom inference is OFF, these variables are left untouched.
-- **Multi-model discovery & `/model` sync:** Use `personal-pin models` (or `/personal-pin models` in chat) to query `GET <inferenceUrl>/v1/models` and populate `modelPicker` in `~/.claude/settings.json` (always writing a `0600` timestamped `.bak-*` backup before every change):
+- **Multi-model discovery & `/model` sync:** Use `personal-pin models` (or `/personal-pin models` in chat) to query `GET <inferenceUrl>/v1/models` and populate `modelPicker` in `~/.claude/settings.json` (always writing a `0600` timestamped `.bak-*` backup before every change). When the local YAML config declares `harnesses.*.models`, the same command instead lists (and syncs) the **unified multi-harness catalog** with `<harness>/<model>` IDs:
   ```bash
   # Discover available models from the configured custom endpoint
   node ./bin/pin-daemon.mjs models
@@ -206,6 +207,65 @@ node ./bin/pin-daemon.mjs accounts                 # all 4 harnesses
 node ./bin/pin-daemon.mjs accounts --harness agy   # agy/antigravity alias works
 node ./bin/pin-daemon.mjs failover                 # rotations + resume hints
 ```
+
+### Local YAML config (`~/.config/personal-pin/config.yaml`)
+
+`personal-pin` reads an optional local YAML config that lives **outside the repo** (default `~/.config/personal-pin/config.yaml`, overridable with `--config <path>` or `PERSONAL_PIN_CONFIG`). It is parsed by a zero-dependency YAML subset parser and holds **no secrets** — accounts are folder-name references resolved under `accountsRoot`:
+
+```yaml
+account: account-a                 # pinned Claude account for Remote Control (/rc) + Artifacts
+email: user@example.com            # optional display label
+quotaFailover: true                # automatic inference quota failover
+quotaFailoverCooldownMs: 300000    # per-account cooldown after quota exhaustion
+accountsRoot: ~/.local/share/ai-harness/accounts
+
+harnesses:
+  codex:
+    endpoint: https://api.openai.com/v1
+    protocol: openai               # openai (Chat Completions) | anthropic (Messages API passthrough)
+    accounts: [account-a]          # folders under <accountsRoot>/codex/<account>
+    models:
+      - id: gpt-5-codex
+        alias: codex               # optional short alias usable as the /model id
+  kimi:
+    endpoint: https://api.kimi.com/coding
+    protocol: anthropic
+    accounts: [account-b]
+    models:
+      - id: kimi-k2-thinking
+```
+
+Precedence: explicit CLI flags/env vars > local YAML config > persisted `config.json`. Remote Control (`/rc`, control-plane, `worker_jwt`) and Artifacts **always** stay pinned to the YAML `account` (a Claude account) — no matter which harness serves inference.
+
+Generate or refresh the file from your logged-in ai-harness accounts with:
+
+```bash
+node ./bin/pin-daemon.mjs sync-ai-harness [--accounts-root <dir>] [--config <path>] [--dry-run] [--json]
+```
+
+The command discovers accounts in the ai-harness layout (skipping symlinks, invalid names, and directories without credentials), updates the per-harness `accounts` lists, and **preserves manual customizations** (endpoints, protocols, aliases, failover knobs). It writes with `0600` (directory `0700`) and never stores tokens, cookies, or passwords. Only the generic, placeholder-only [`config.example.yaml`](config.example.yaml) is committed to the repo; real configs are gitignored.
+
+### Unified model catalog & multi-harness inference routing
+
+When the YAML config declares `harnesses.*.models`, `personal-pin` exposes a **unified catalog** of every configured harness's models:
+
+- `GET /v1/models` on `api.anthropic.com` is answered locally by the proxy (Anthropic shape, unless a custom `inferenceUrl` passthrough is active).
+- `GET /__personal_pin_models` on the authenticated control plane returns the catalog plus per-harness protocol metadata.
+- `node ./bin/pin-daemon.mjs models` (or `/personal-pin models`) lists it, and `models --sync` writes the prefixed model IDs into Claude Code's `/model` picker via the existing `modelPicker` sync mechanism.
+
+Requesting a catalog model routes **only inference** (`POST /v1/messages`, `/v1/messages/count_tokens`) to that harness's endpoint and one of its connected accounts' credentials:
+
+- Model IDs are requested as `<harness>/<model>` (e.g. `kimi/kimi-k2-thinking`, `agy/gemini-3-pro`, `codex/gpt-5-codex`) or via a configured `alias`. `claude/<model>` strips the prefix and keeps normal Anthropic routing.
+- `protocol: anthropic` forwards the Messages API request/response (JSON or SSE) after stripping OAuth/session headers and injecting the harness account token.
+- `protocol: openai` translates Anthropic Messages ↔ OpenAI Chat Completions: `system`/`user`/`assistant` messages, `tool_use`/`tool_result` ↔ `tool_calls`/`tool` messages, `tools`, `tool_choice`, `max_tokens`, `temperature`, `stop_sequences`, JSON responses, and SSE streaming (Anthropic `message_start` / `content_block_*` / `message_delta` / `message_stop` events are synthesized from OpenAI chunks).
+- With `--quota-failover` active, quota exhaustion (`HTTP 429`, `rate_limit`/`quota_exceeded`/`usage_limit`/`insufficient_quota`) rotates between that harness's accounts with per-account cooldowns; with it off, a single account is attempted and quota errors are returned unchanged.
+- Harness endpoints get the same SSRF DNS/IP validation as custom inference, harness tokens are never sent to any other host, and tokens never appear in logs, health output, or the YAML.
+
+**Protocol limitations (handled cleanly, without crashing or corrupting streams):**
+
+- OpenAI-compatible targets: image/document blocks inside messages are dropped (text, tools, and tool results are translated); `POST /v1/messages/count_tokens` returns a clean `HTTP 400` for `protocol: openai` harnesses; non-Claude harness tokens are read from their credential files but are not auto-refreshed (no OAuth refresh for third-party harnesses).
+- Mid-stream upstream errors terminate the translated SSE stream with an Anthropic `error` event followed by `message_stop`.
+- Harnesses with a model catalog but no `endpoint` return a clean `HTTP 503 configuration_error` instead of crashing.
 
 ## Support & Requirements
 
@@ -430,6 +490,7 @@ node ./bin/pin-daemon.mjs status
 node ./bin/pin-daemon.mjs json
 node ./bin/pin-daemon.mjs accounts [--harness agy|kimi|claude|codex] [--json]
 node ./bin/pin-daemon.mjs failover [--json]
+node ./bin/pin-daemon.mjs sync-ai-harness [--accounts-root <dir>] [--config <path>] [--dry-run] [--json]
 node ./bin/pin-daemon.mjs trust-ca
 node ./bin/pin-daemon.mjs serve
 
@@ -472,6 +533,9 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `--quota-failover-cooldown-ms <n>` | `1000..86400000` | Default per-account cooldown after quota exhaustion (default: `300000`). |
 | `--harness-accounts <spec>` | `harness:account=/abs/path` | Register an extra connection (repeatable; also `PERSONAL_PIN_HARNESS_ACCOUNTS`). |
 | `--harness <id>` | `agy \| antigravity \| kimi \| claude \| codex` | Filter `accounts`/`failover` output to one harness. |
+| `--config <path>` | YAML file path | Local config path (default: `PERSONAL_PIN_CONFIG` or `~/.config/personal-pin/config.yaml`). |
+| `--accounts-root <dir>` | Directory (`sync-ai-harness`) | Override the ai-harness accounts root used for discovery. |
+| `--dry-run` | Flag (`sync-ai-harness`) | Print the planned YAML update without writing. |
 | `--sync` | Flag (`models` only) | Sync discovered (or `--models`) custom models into `modelPicker.options` in `settings.json` (creates `0600` backup). |
 | `--clear` | Flag (`models` only) | Remove `[personal-pin]`-managed rows from `modelPicker.options` in `settings.json` (creates `0600` backup). |
 | `--replace` | Flag (`models --sync`) | Set `modelPicker.replaceBuiltInOptions = true` when syncing models. |
@@ -511,6 +575,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 | `PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS` | `300000` | Default per-account cooldown after quota exhaustion (integer ms, `1000..86400000`). |
 | `PERSONAL_PIN_ACCOUNTS_ROOT` | `~/.local/share/ai-harness/accounts` | ai-harness accounts root used for `<harness>/<account>` discovery of `agy`, `kimi`, `claude`, and `codex` connections (plus the local quota store). |
 | `PERSONAL_PIN_HARNESS_ACCOUNTS` | unset | Comma-separated extra connections: `harness:account=/abs/creds/path` (paths validated; symlinks rejected). |
+| `PERSONAL_PIN_CONFIG` | `~/.config/personal-pin/config.yaml` | Local YAML config (pinned account, failover knobs, per-harness endpoints/model catalogs). Never stores secrets. |
 | `NODE_EXTRA_CA_CERTS` | unset | Path to the local CA PEM so Node.js/Claude Code trusts the MITM certificate. |
 
 </details>
@@ -524,6 +589,7 @@ Add `--json` to `ensure`, `restart`, `status`, `setup`, or `trust-ca` for machin
 - **Canonical route matching & fail-closed pinning**: Paths are URL-decoded and normalized before classification; `..` traversal and ambiguous MCP tool names are rejected; pinned writes and `/rc` fail closed (`503`) if pinned credentials are unavailable rather than leaking active session tokens.
 - **Header & key hygiene**: `cookie`, foreign `x-organization-uuid`, and cross-account `x-trusted-device-token` headers are stripped on pinned requests; private keys are created `0600` inside `0700` directories; standalone local CA certificates are never added to upstream TLS trust roots.
 - **Custom inference isolation & SSRF defense**: When `inferenceUrl` is configured, embedded URL credentials and non-loopback `http://` targets are rejected, DNS resolutions are verified against SSRF ranges (`169.254.0.0/16`, `fe80::/10`, unspecified, and private ranges unless `PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE=1`), OAuth headers (`authorization`, `x-organization-uuid`, `x-trusted-device-token`, `x-anthropic-billing-header`, `cookie`, and `oauth-*` tokens in `anthropic-beta`) are stripped before forwarding to the custom endpoint, `inferenceApiKeyFile` enforces non-symlink regular file + `0600` permissions, external endpoints fail closed (`503`) without falling back to Anthropic billing, and custom API keys are never sent to `api.anthropic.com` or exposed in `config.json`, CLI args, logs, or health responses.
+- **Multi-harness isolation**: Harness account tokens are read from their own credential files at request time, injected only into requests to that harness's configured endpoint (validated with the same SSRF DNS/IP checks, with test-friendly dependency injection), and never logged, persisted, sent to `api.anthropic.com`, or written to the local YAML config. The local YAML file is secret-free by construction and written `0600` inside a `0700` directory.
 
 </details>
 

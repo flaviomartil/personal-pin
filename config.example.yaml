@@ -1,0 +1,47 @@
+# personal-pin local configuration — GENERIC EXAMPLE (100% fictitious placeholders).
+#
+# Copy to ~/.config/personal-pin/config.yaml (or point PERSONAL_PIN_CONFIG at your copy)
+# and adjust to your setup. This file is the ONLY config committed to the repo;
+# real local configs must stay outside the repo and out of version control.
+#
+# SECURITY: never store tokens, cookies, passwords, or any other secrets in this
+# file. Accounts are folder-name references only, resolved under accountsRoot.
+
+# Pinned Claude account used for Remote Control (/rc) and Artifacts (both stay
+# 100% pinned here even when inference is routed to another harness).
+account: account-a
+email: user@example.com
+
+# Automatic inference quota failover across the connected accounts of a harness.
+quotaFailover: true
+quotaFailoverCooldownMs: 300000
+
+# ai-harness accounts root: <accountsRoot>/<harness>/<account>/ holds the
+# per-harness credential files (tokens never enter this YAML).
+accountsRoot: ~/.local/share/ai-harness/accounts
+
+harnesses:
+  claude:
+    accounts: [account-a, account-b]
+    models:
+      - id: claude-sonnet-4-6
+  codex:
+    endpoint: https://api.openai.com/v1
+    protocol: openai
+    accounts: [account-a]
+    models:
+      - id: gpt-5-codex
+        alias: codex
+  kimi:
+    endpoint: https://api.kimi.com/coding
+    protocol: anthropic
+    accounts: [account-b]
+    models:
+      - id: kimi-k2-thinking
+  agy:
+    endpoint: https://antigravity.example.com/v1
+    protocol: anthropic
+    accounts: [account-a]
+    models:
+      - id: gemini-3-pro
+        alias: agy-pro

@@ -52,9 +52,11 @@ const COMMAND_USAGE = [
   "  json                           Output machine-readable daemon health JSON",
   "  mode                           Show available artifact modes",
   "  mode <mode> | <mode>           Switch artifact mode live (all-to-one | all-to-all | one-to-one | read-only | block | off)",
-  "  models [options]               Discover or sync custom models to /model (--sync, --clear, --replace, --models, --behaves-as, --filter, --limit, --settings)",
+  "  models [options]               List the unified multi-harness model catalog or sync models to /model (--sync, --clear, --replace, --models, --behaves-as, --filter, --limit, --settings)",
   "  accounts [--harness <harness>] List multi-harness account connections (agy, kimi, claude, codex)",
   "  failover                       Show quota failover state, rotations, and resume hints",
+  "  sync-ai-harness [--accounts-root <dir>] [--config <path>] [--dry-run]",
+  "                                 Discover logged-in harness accounts and update the local YAML config (never writes secrets)",
   "  restart                        Restart the local daemon with current plugin settings",
   "  trust-ca                       Show the local CA path and trust instructions",
   "  rc                             Start Remote Control (/rc) on the pinned account",
@@ -748,6 +750,37 @@ function parseModelsCommandArgs(tokens: readonly string[]): { args: string[]; er
   return { args: parsed };
 }
 
+const SYNC_HARNESS_BOOL_FLAGS = new Set(["--dry-run", "--json"]);
+const SYNC_HARNESS_VALUE_FLAGS = new Set(["--accounts-root", "--config"]);
+
+function parseSyncAiHarnessArgs(tokens: readonly string[]): { args: string[]; error?: string } {
+  const parsed: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] || "";
+    if (CONTROL_CHARS_RE.test(tok)) {
+      return { args: [], error: "[personal-pin] sync-ai-harness arguments contain unsupported control characters." };
+    }
+    if (SYNC_HARNESS_BOOL_FLAGS.has(tok)) {
+      parsed.push(tok);
+      continue;
+    }
+    if (SYNC_HARNESS_VALUE_FLAGS.has(tok)) {
+      const nextTok = tokens[i + 1];
+      if (!nextTok || nextTok.startsWith("-") || CONTROL_CHARS_RE.test(nextTok)) {
+        return { args: [], error: `[personal-pin] Missing or invalid value for ${tok}.` };
+      }
+      parsed.push(tok, nextTok);
+      i += 1;
+      continue;
+    }
+    return {
+      args: [],
+      error: `[personal-pin] Unsupported argument "${sanitizeOneLine(tok)}" for /personal-pin sync-ai-harness.`,
+    };
+  }
+  return { args: parsed };
+}
+
 async function collectNodeCandidates($: CoreEngineInterface): Promise<string[]> {
   const candidates: string[] = [];
   const seen = new Set<string>();
@@ -983,7 +1016,7 @@ export const register: Register = (on, options) => {
       name: "personal-pin",
       description: `Status and control for pinned Artifacts and Remote Control (/rc) on ${cfg.targetLabel}`,
       argumentHint:
-        "[status|setup|mode|all-to-one|all-to-all|one-to-one|read-only|block|off|models|accounts|failover|rc|restart|trust-ca|json|help]",
+        "[status|setup|mode|all-to-one|all-to-all|one-to-one|read-only|block|off|models|accounts|failover|sync-ai-harness|rc|restart|trust-ca|json|help]",
     });
 
     if (cfg.configError) {
@@ -1085,7 +1118,7 @@ export const register: Register = (on, options) => {
     const rawArgs = (event.args || "status").trim();
     const parts = rawArgs.split(/\s+/).filter(Boolean);
     const headRaw = (parts[0] || "status").toLowerCase();
-    const allowsFlags = headRaw === "models" || headRaw === "accounts";
+    const allowsFlags = headRaw === "models" || headRaw === "accounts" || headRaw === "sync-ai-harness";
     if (!allowsFlags && parts.some((token) => token.startsWith("-"))) {
       return {
         text: `[personal-pin] CLI flags starting with "-" are not allowed in /personal-pin. Use positional subcommands only.\n\n${COMMAND_USAGE}`,
@@ -1189,6 +1222,14 @@ export const register: Register = (on, options) => {
       const modelsArgs = ["models", ...parsedModels.args, "--port", String(cfg.proxyPort)];
       appendInferenceFlags(modelsArgs, resolvedInference);
       return runTextCommand($, runtimeState, "models", modelsArgs);
+    }
+
+    if (headRaw === "sync-ai-harness") {
+      const parsedSync = parseSyncAiHarnessArgs(parts.slice(1));
+      if (parsedSync.error) {
+        return { text: `${parsedSync.error}\n\n${COMMAND_USAGE}` };
+      }
+      return runTextCommand($, runtimeState, "sync-ai-harness", ["sync-ai-harness", ...parsedSync.args]);
     }
 
     if (headRaw === "accounts" || headRaw === "failover") {

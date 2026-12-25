@@ -28,6 +28,7 @@ import net from "node:net";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, posix as posixPath, relative, resolve, sep } from "node:path";
 import { createInterface } from "node:readline";
+import { Transform } from "node:stream";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 
@@ -77,7 +78,7 @@ const HARNESS_ALIASES = new Map([
 
 export const DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS = 300_000;
 const QUOTA_USAGE_MAX_AGE_MS = 15 * 60_000;
-const QUOTA_BODY_TYPES = new Set(["rate_limit", "quota_exceeded", "usage_limit"]);
+const QUOTA_BODY_TYPES = new Set(["rate_limit", "quota_exceeded", "usage_limit", "insufficient_quota"]);
 
 /** Normalize a harness id, accepting 'agy' and 'antigravity' as synonyms. Returns null when unknown. */
 export function normalizeHarnessId(raw) {
@@ -94,6 +95,985 @@ export function resolveAccountsRoot(env = process.env) {
   }
   const homeDir = env.HOME || HOME;
   return join(homeDir, ".local", "share", "ai-harness", "accounts");
+}
+
+/* ------------------------------------------------------------------------ *
+ * Local YAML configuration (lives OUTSIDE the repo; never stores secrets)
+ * ------------------------------------------------------------------------ */
+
+export const LOCAL_CONFIG_ENV_VAR = "PERSONAL_PIN_CONFIG";
+
+/** Resolve the local YAML config path: explicit > PERSONAL_PIN_CONFIG > XDG default. */
+export function resolveLocalConfigPath(env = process.env, explicitPath = "") {
+  const raw = typeof explicitPath === "string" && explicitPath.trim() ? explicitPath : env[LOCAL_CONFIG_ENV_VAR] || "";
+  if (raw && typeof raw === "string" && raw.trim()) {
+    const trimmed = raw.trim();
+    if (/[\x00-\x1f\x7f]/.test(trimmed)) {
+      throw new Error("Invalid local config path: unsupported control characters.");
+    }
+    return resolve(expandHomePath(trimmed, env));
+  }
+  const homeDir = env.HOME || HOME;
+  const base = typeof env.XDG_CONFIG_HOME === "string" && env.XDG_CONFIG_HOME.trim() ? env.XDG_CONFIG_HOME.trim() : join(homeDir, ".config");
+  return join(base, "personal-pin", "config.yaml");
+}
+
+function stripYamlComment(line) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < line.length; i += 1) {
+    const ch = line[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === "#" && (i === 0 || line[i - 1] === " " || line[i - 1] === "\t")) {
+      return line.slice(0, i);
+    }
+  }
+  return line;
+}
+
+function parseYamlScalar(raw) {
+  const text = String(raw ?? "").trim();
+  if (text === "") return "";
+  if (text === "~" || /^null$/i.test(text)) return null;
+  if (/^true$/i.test(text)) return true;
+  if (/^false$/i.test(text)) return false;
+  if (text.startsWith("[") && text.endsWith("]")) {
+    const inner = text.slice(1, -1).trim();
+    if (!inner) return [];
+    const parts = [];
+    let cur = "";
+    let inSingle = false;
+    let inDouble = false;
+    for (const ch of inner) {
+      if (inSingle) {
+        cur += ch;
+        if (ch === "'") inSingle = false;
+        continue;
+      }
+      if (inDouble) {
+        cur += ch;
+        if (ch === '"') inDouble = false;
+        continue;
+      }
+      if (ch === "'") {
+        inSingle = true;
+        cur += ch;
+      } else if (ch === '"') {
+        inDouble = true;
+        cur += ch;
+      } else if (ch === ",") {
+        parts.push(cur);
+        cur = "";
+      } else {
+        cur += ch;
+      }
+    }
+    parts.push(cur);
+    return parts.map((p) => parseYamlScalar(p));
+  }
+  if (text.startsWith("{") && text.endsWith("}")) {
+    throw new Error("Flow mappings are not supported in the personal-pin YAML subset.");
+  }
+  if (text.length >= 2 && text.startsWith("'") && text.endsWith("'")) {
+    return text.slice(1, -1).replace(/''/g, "'");
+  }
+  if (text.length >= 2 && text.startsWith('"') && text.endsWith('"')) {
+    try {
+      return JSON.parse(text);
+    } catch {
+      return text.slice(1, -1);
+    }
+  }
+  if (/^-?\d+$/.test(text)) return Number(text);
+  if (/^-?\d+\.\d+$/.test(text)) return Number(text);
+  return text;
+}
+
+function splitYamlKey(content) {
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = 0; i < content.length; i += 1) {
+    const ch = content[i];
+    if (inSingle) {
+      if (ch === "'") inSingle = false;
+      continue;
+    }
+    if (inDouble) {
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") inSingle = true;
+    else if (ch === '"') inDouble = true;
+    else if (ch === ":") {
+      const next = content[i + 1];
+      if (next === undefined || next === " " || next === "\t") {
+        const rawKey = content.slice(0, i).trim();
+        const rest = content.slice(i + 1).trim();
+        if (!rawKey) return null;
+        let key = rawKey;
+        if (rawKey.length >= 2 && rawKey.startsWith('"') && rawKey.endsWith('"')) {
+          try {
+            key = JSON.parse(rawKey);
+          } catch {
+            key = rawKey.slice(1, -1);
+          }
+        } else if (rawKey.length >= 2 && rawKey.startsWith("'") && rawKey.endsWith("'")) {
+          key = rawKey.slice(1, -1).replace(/''/g, "'");
+        }
+        if (typeof key !== "string" || !key || /[\x00-\x1f\x7f]/.test(key)) return null;
+        return { key, rest };
+      }
+    }
+  }
+  return null;
+}
+
+function isYamlSeqItem(content) {
+  return content === "-" || content.startsWith("- ");
+}
+
+/** Parse the personal-pin YAML subset (indentation maps, block/flow sequences, scalars, comments). */
+export function parseYaml(text) {
+  if (typeof text !== "string") throw new Error("YAML input must be a string.");
+  const lines = [];
+  const rawLines = text.split(/\r?\n/);
+  for (let idx = 0; idx < rawLines.length; idx += 1) {
+    const raw = rawLines[idx];
+    const withoutComment = stripYamlComment(raw);
+    if (!withoutComment.trim()) continue;
+    const indentMatch = /^[ \t]*/.exec(withoutComment);
+    const indent = indentMatch ? indentMatch[0].length : 0;
+    if (/\t/.exec(withoutComment.slice(0, indent))) {
+      throw new Error(`YAML parse error on line ${idx + 1}: tabs are not supported for indentation.`);
+    }
+    const content = withoutComment.slice(indent).trimEnd();
+    if (!content.trim()) continue;
+    lines.push({ indent, content, lineNo: idx + 1 });
+  }
+
+  const parseBlock = (start, indent) => {
+    const first = lines[start];
+    if (!first) return { value: null, next: start };
+    if (first.indent !== indent) {
+      throw new Error(`YAML parse error on line ${first.lineNo}: unexpected indentation.`);
+    }
+    if (isYamlSeqItem(first.content)) return parseSeq(start, indent);
+    return parseMap(start, indent);
+  };
+
+  const parseMap = (start, indent) => {
+    const obj = {};
+    let i = start;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < indent) break;
+      if (line.indent > indent) {
+        throw new Error(`YAML parse error on line ${line.lineNo}: unexpected nested indentation.`);
+      }
+      if (isYamlSeqItem(line.content)) break;
+      const pair = splitYamlKey(line.content);
+      if (!pair) {
+        throw new Error(`YAML parse error on line ${line.lineNo}: expected "key: value".`);
+      }
+      if (pair.rest !== "") {
+        obj[pair.key] = parseYamlScalar(pair.rest);
+        i += 1;
+      } else if (i + 1 < lines.length && lines[i + 1].indent > indent) {
+        const child = parseBlock(i + 1, lines[i + 1].indent);
+        obj[pair.key] = child.value;
+        i = child.next;
+      } else {
+        obj[pair.key] = null;
+        i += 1;
+      }
+    }
+    return { value: obj, next: i };
+  };
+
+  const parseSeq = (start, indent) => {
+    const arr = [];
+    let i = start;
+    while (i < lines.length) {
+      const line = lines[i];
+      if (line.indent < indent) break;
+      if (line.indent > indent) {
+        throw new Error(`YAML parse error on line ${line.lineNo}: unexpected nested indentation.`);
+      }
+      if (!isYamlSeqItem(line.content)) break;
+      const rest = line.content === "-" ? "" : line.content.slice(2).trim();
+      if (rest === "") {
+        if (i + 1 < lines.length && lines[i + 1].indent > indent) {
+          const child = parseBlock(i + 1, lines[i + 1].indent);
+          arr.push(child.value);
+          i = child.next;
+        } else {
+          arr.push(null);
+          i += 1;
+        }
+        continue;
+      }
+      const inlinePair = splitYamlKey(rest);
+      if (inlinePair) {
+        const nextLine = lines[i + 1];
+        const virtualIndent =
+          nextLine && nextLine.indent > indent && !isYamlSeqItem(nextLine.content) ? nextLine.indent : indent + 2;
+        const virtualLines = [{ indent: virtualIndent, content: rest, lineNo: line.lineNo }];
+        let j = i + 1;
+        while (j < lines.length && lines[j].indent > indent) {
+          virtualLines.push(lines[j]);
+          j += 1;
+        }
+        const saved = lines.splice(i, j - i, ...virtualLines);
+        void saved;
+        const child = parseMap(i, virtualIndent);
+        arr.push(child.value);
+        i = child.next;
+        continue;
+      }
+      arr.push(parseYamlScalar(rest));
+      i += 1;
+    }
+    return { value: arr, next: i };
+  };
+
+  if (lines.length === 0) return {};
+  const result = parseBlock(0, lines[0].indent);
+  if (result.next !== lines.length) {
+    throw new Error(`YAML parse error on line ${lines[result.next].lineNo}: unexpected content.`);
+  }
+  return result.value;
+}
+
+function yamlScalarToString(value) {
+  if (value === null || value === undefined) return "";
+  if (typeof value === "boolean") return value ? "true" : "false";
+  if (typeof value === "number") return String(value);
+  const str = String(value);
+  if (str === "") return "''";
+  if (
+    /^[\s]|[\s]$/.test(str) ||
+    /[:#\[\]{},&*?|>%@`!]/.test(str) ||
+    /^(true|false|null|~)$/i.test(str) ||
+    /^[-+]?\d+(\.\d+)?$/.test(str) ||
+    str.includes("\n") ||
+    str.includes("'") ||
+    str.includes('"')
+  ) {
+    return JSON.stringify(str);
+  }
+  return str;
+}
+
+function emitYaml(value, indent, out) {
+  const pad = "  ".repeat(indent);
+  if (Array.isArray(value)) {
+    if (value.length === 0) {
+      out.push(`${pad}[]`);
+      return;
+    }
+    for (const item of value) {
+      if (item && typeof item === "object" && !Array.isArray(item)) {
+        const keys = Object.keys(item);
+        if (keys.length === 0) {
+          out.push(`${pad}- {}`);
+          continue;
+        }
+        const [firstKey, ...restKeys] = keys;
+        const firstVal = item[firstKey];
+        if (firstVal && typeof firstVal === "object") {
+          out.push(`${pad}- ${yamlScalarToString(firstKey)}:`);
+          emitYaml(firstVal, indent + 1, out);
+        } else {
+          out.push(`${pad}- ${yamlScalarToString(firstKey)}: ${yamlScalarToString(firstVal)}`);
+        }
+        for (const key of restKeys) {
+          const val = item[key];
+          if (val && typeof val === "object") {
+            out.push(`${"  ".repeat(indent + 1)}${yamlScalarToString(key)}:`);
+            emitYaml(val, indent + 2, out);
+          } else {
+            out.push(`${"  ".repeat(indent + 1)}${yamlScalarToString(key)}: ${yamlScalarToString(val)}`);
+          }
+        }
+        continue;
+      }
+      if (item && typeof item === "object") {
+        out.push(`${pad}-`);
+        emitYaml(item, indent + 1, out);
+        continue;
+      }
+      out.push(`${pad}- ${yamlScalarToString(item)}`);
+    }
+    return;
+  }
+  if (value && typeof value === "object") {
+    const keys = Object.keys(value);
+    if (keys.length === 0) {
+      out.push(`${pad}{}`);
+      return;
+    }
+    for (const key of keys) {
+      const val = value[key];
+      if (val && typeof val === "object") {
+        out.push(`${pad}${yamlScalarToString(key)}:`);
+        emitYaml(val, indent + 1, out);
+      } else {
+        out.push(`${pad}${yamlScalarToString(key)}: ${yamlScalarToString(val)}`);
+      }
+    }
+    return;
+  }
+  out.push(`${pad}${yamlScalarToString(value)}`);
+}
+
+/** Serialize a config object to the personal-pin YAML subset (stable key order as given). */
+export function stringifyYaml(value) {
+  const out = [];
+  emitYaml(value && typeof value === "object" && !Array.isArray(value) ? value : {}, 0, out);
+  return `${out.join("\n")}\n`;
+}
+
+/** Read + parse the local YAML config file; returns { exists, raw, error } (raw=null when absent/empty). */
+export function readLocalConfigFile(configPath) {
+  try {
+    const st = lstatSync(configPath);
+    if (st.isSymbolicLink() || !st.isFile()) {
+      return { exists: false, raw: null, error: null };
+    }
+    const text = readFileSync(configPath, "utf8");
+    if (!text.trim()) return { exists: true, raw: {}, error: null };
+    const parsed = parseYaml(text);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return { exists: true, raw: null, error: "Top-level YAML value must be a mapping." };
+    }
+    return { exists: true, raw: parsed, error: null };
+  } catch (err) {
+    if (err?.code === "ENOENT") return { exists: false, raw: null, error: null };
+    return { exists: false, raw: null, error: sanitizeText(err?.message || String(err), 300) };
+  }
+}
+
+const HARNESS_MODEL_ID_RE = /^[^\x00-\x1f\x7f]{1,200}$/;
+
+/** Validate + normalize a parsed local YAML config object (drops unknown/invalid fields, never keeps secrets). */
+export function normalizeLocalConfig(raw) {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return { harnesses: {} };
+  const out = { harnesses: {} };
+  if (typeof raw.account === "string" && isValidAccountName(raw.account.trim())) {
+    out.account = raw.account.trim();
+  }
+  if (typeof raw.email === "string" && raw.email.trim()) {
+    out.email = sanitizeText(raw.email.trim(), 254);
+  }
+  if (typeof raw.quotaFailover === "boolean") out.quotaFailover = raw.quotaFailover;
+  if (
+    typeof raw.quotaFailoverCooldownMs === "number" &&
+    Number.isFinite(raw.quotaFailoverCooldownMs) &&
+    raw.quotaFailoverCooldownMs >= 1000 &&
+    raw.quotaFailoverCooldownMs <= 86_400_000
+  ) {
+    out.quotaFailoverCooldownMs = Math.trunc(raw.quotaFailoverCooldownMs);
+  }
+  if (typeof raw.accountsRoot === "string" && raw.accountsRoot.trim() && !/[\x00-\x1f\x7f]/.test(raw.accountsRoot)) {
+    out.accountsRoot = raw.accountsRoot.trim();
+  }
+  const harnesses = raw.harnesses;
+  if (harnesses && typeof harnesses === "object" && !Array.isArray(harnesses)) {
+    for (const [rawKey, val] of Object.entries(harnesses)) {
+      const harness = normalizeHarnessId(rawKey);
+      if (!harness || !val || typeof val !== "object" || Array.isArray(val)) continue;
+      const hc = {};
+      if (Array.isArray(val.accounts)) {
+        const accounts = [];
+        const seen = new Set();
+        for (const name of val.accounts) {
+          if (typeof name !== "string") continue;
+          const trimmed = name.trim();
+          if (!isValidAccountName(trimmed) || seen.has(trimmed)) continue;
+          seen.add(trimmed);
+          accounts.push(trimmed);
+        }
+        if (accounts.length > 0) hc.accounts = accounts;
+      }
+      if (typeof val.endpoint === "string" && val.endpoint.trim() && !/[\x00-\x1f\x7f]/.test(val.endpoint)) {
+        hc.endpoint = val.endpoint.trim();
+      }
+      if (typeof val.protocol === "string") {
+        const protocol = val.protocol.trim().toLowerCase();
+        if (protocol === "openai" || protocol === "anthropic") hc.protocol = protocol;
+      }
+      if (typeof val.authHeader === "string") {
+        try {
+          hc.authHeader = normalizeInferenceAuthHeader(val.authHeader);
+        } catch {
+          /* keep default */
+        }
+      }
+      if (Array.isArray(val.models)) {
+        const models = [];
+        const seenIds = new Set();
+        for (const item of val.models) {
+          let entry = null;
+          if (typeof item === "string" && HARNESS_MODEL_ID_RE.test(item.trim()) && item.trim()) {
+            entry = { id: item.trim() };
+          } else if (item && typeof item === "object" && !Array.isArray(item) && typeof item.id === "string") {
+            const id = item.id.trim();
+            if (!HARNESS_MODEL_ID_RE.test(id) || !id) continue;
+            entry = { id };
+            for (const extraKey of ["alias", "label", "description"]) {
+              if (typeof item[extraKey] === "string" && item[extraKey].trim()) {
+                entry[extraKey] = sanitizeText(item[extraKey].trim(), extraKey === "description" ? 300 : 120);
+              }
+            }
+          }
+          if (!entry || seenIds.has(entry.id)) continue;
+          seenIds.add(entry.id);
+          models.push(entry);
+        }
+        if (models.length > 0) hc.models = models;
+      }
+      if (Object.keys(hc).length > 0) out.harnesses[harness] = hc;
+    }
+  }
+  return out;
+}
+
+/** Load the normalized local config for the daemon; returns null when no file is configured/present. */
+export function loadServerLocalConfig({ configPath = "", env = process.env } = {}) {
+  const resolved = resolveLocalConfigPath(env, configPath);
+  const loaded = readLocalConfigFile(resolved);
+  if (loaded.error) {
+    throw new Error(`Invalid local config YAML at ${sanitizeText(resolved, 160)}: ${loaded.error}`);
+  }
+  if (!loaded.exists || !loaded.raw) return null;
+  return normalizeLocalConfig(loaded.raw);
+}
+
+/** Resolve a requested model to a harness route ({ harness, model }) via "<harness>/<model>" prefixes or YAML aliases. */
+export function parseHarnessModelRef(modelRaw, harnessConfigs) {
+  if (typeof modelRaw !== "string") return null;
+  const model = modelRaw.trim();
+  if (!model) return null;
+  const m = /^([A-Za-z0-9_-]+)\/(.+)$/.exec(model);
+  if (m) {
+    const harness = normalizeHarnessId(m[1]);
+    const rest = m[2].trim();
+    if (!harness || !rest) return null;
+    return { harness, model: rest, via: "prefix" };
+  }
+  if (harnessConfigs && typeof harnessConfigs === "object") {
+    for (const [rawHarness, cfg] of Object.entries(harnessConfigs)) {
+      const harness = normalizeHarnessId(rawHarness);
+      if (!harness || !cfg || !Array.isArray(cfg.models)) continue;
+      for (const entry of cfg.models) {
+        if (entry && entry.alias && entry.alias === model) {
+          return { harness, model: entry.id, via: "alias" };
+        }
+      }
+    }
+  }
+  return null;
+}
+
+/** Build the unified multi-harness model catalog (non-claude ids are prefixed with "<harness>/"). */
+export function buildUnifiedModelCatalog(harnessConfigs) {
+  const out = [];
+  const seen = new Set();
+  for (const harness of HARNESS_IDS) {
+    const cfg = harnessConfigs?.[harness];
+    if (!cfg || !Array.isArray(cfg.models)) continue;
+    for (const entry of cfg.models) {
+      const id = harness === "claude" ? entry.id : `${harness}/${entry.id}`;
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        id,
+        label: entry.label || entry.id,
+        description: entry.description || (harness === "claude" ? "" : `Routed to the ${harness} harness`),
+        harness,
+        alias: entry.alias || null,
+      });
+    }
+  }
+  return out;
+}
+
+/** Best-effort access-token extraction from a non-Claude harness credential file (never logs values). */
+const HARNESS_TOKEN_CANDIDATES = {
+  codex: [["tokens", "access_token"], ["OPENAI_API_KEY"], ["api_key"], ["access_token"], ["token"]],
+  kimi: [["access_token"], ["accessToken"], ["api_key"], ["apiKey"], ["token"], ["key"]],
+  agy: [["access_token"], ["accessToken"], ["token"], ["api_key"], ["apiKey"]],
+};
+
+export function readHarnessAccessToken(harnessRaw, credsPath) {
+  const harness = normalizeHarnessId(harnessRaw);
+  if (!harness || harness === "claude" || typeof credsPath !== "string" || !credsPath) return null;
+  let parsed = null;
+  try {
+    const st = lstatSync(credsPath);
+    if (st.isSymbolicLink() || !st.isFile() || st.size > 65_536) return null;
+    parsed = JSON.parse(readFileSync(credsPath, "utf8"));
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+  for (const path of HARNESS_TOKEN_CANDIDATES[harness] || []) {
+    let cur = parsed;
+    for (const key of path) {
+      cur = cur?.[key];
+    }
+    if (typeof cur === "string" && cur.trim() && !/[\x00-\x1f\x7f]/.test(cur)) {
+      return cur.trim();
+    }
+  }
+  return null;
+}
+
+/** Resolve the credential file path for a harness account under the ai-harness layout. */
+export function harnessCredentialPath(harnessRaw, account, accountsRoot) {
+  const harness = normalizeHarnessId(harnessRaw);
+  if (!harness || !isValidAccountName(account) || !accountsRoot) return null;
+  const dir = join(accountsRoot, HARNESS_META[harness].dir, account);
+  for (const file of HARNESS_META[harness].credentialFiles) {
+    const candidate = join(dir, file);
+    if (isReadableFile(candidate)) return candidate;
+  }
+  return join(dir, HARNESS_META[harness].credentialFiles[0]);
+}
+
+export const HARNESS_PROTOCOL_DEFAULTS = Object.freeze({
+  claude: "anthropic",
+  codex: "openai",
+  kimi: "anthropic",
+  agy: "anthropic",
+});
+
+/* ----- Anthropic Messages <-> OpenAI Chat Completions translation -------- */
+
+function extractTextFromContent(content) {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts = [];
+  for (const block of content) {
+    if (block && typeof block === "object" && block.type === "text" && typeof block.text === "string") {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n");
+}
+
+function safeJsonStringify(value) {
+  try {
+    return JSON.stringify(value ?? {});
+  } catch {
+    return "{}";
+  }
+}
+
+/** Translate an Anthropic Messages request body into an OpenAI Chat Completions request. */
+export function translateAnthropicMessagesToOpenAi(body) {
+  if (!body || typeof body !== "object" || Array.isArray(body)) {
+    return { ok: false, error: "request body must be a JSON object" };
+  }
+  const messages = [];
+  const systemText = extractTextFromContent(body.system);
+  if (systemText) messages.push({ role: "system", content: systemText });
+
+  const sourceMessages = Array.isArray(body.messages) ? body.messages : [];
+  for (const msg of sourceMessages) {
+    if (!msg || typeof msg !== "object") continue;
+    if (msg.role === "assistant") {
+      const textParts = [];
+      const toolCalls = [];
+      const content = msg.content;
+      if (typeof content === "string") {
+        textParts.push(content);
+      } else if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!block || typeof block !== "object") continue;
+          if (block.type === "text") textParts.push(String(block.text ?? ""));
+          else if (block.type === "tool_use") {
+            toolCalls.push({
+              id: String(block.id ?? ""),
+              type: "function",
+              function: { name: String(block.name ?? ""), arguments: safeJsonStringify(block.input) },
+            });
+          }
+        }
+      }
+      const outMsg = { role: "assistant", content: textParts.join("\n") };
+      if (toolCalls.length > 0) outMsg.tool_calls = toolCalls;
+      messages.push(outMsg);
+      continue;
+    }
+    const content = msg.content;
+    if (typeof content === "string") {
+      messages.push({ role: "user", content });
+      continue;
+    }
+    if (Array.isArray(content)) {
+      const texts = [];
+      for (const block of content) {
+        if (!block || typeof block !== "object") continue;
+        if (block.type === "text") {
+          texts.push(String(block.text ?? ""));
+        } else if (block.type === "tool_result") {
+          messages.push({
+            role: "tool",
+            tool_call_id: String(block.tool_use_id ?? ""),
+            content: extractTextFromContent(block.content),
+          });
+        }
+        // Image/document blocks are dropped for OpenAI-compatible targets (see README limitations).
+      }
+      if (texts.length > 0) {
+        messages.push({ role: "user", content: texts.join("\n") });
+      }
+      continue;
+    }
+    messages.push({ role: "user", content: "" });
+  }
+
+  const out = { model: String(body.model ?? ""), messages };
+  if (Number.isFinite(body.max_tokens)) out.max_tokens = Math.trunc(body.max_tokens);
+  if (Number.isFinite(body.temperature)) out.temperature = body.temperature;
+  if (Number.isFinite(body.top_p)) out.top_p = body.top_p;
+  if (Array.isArray(body.stop_sequences)) {
+    const stop = body.stop_sequences.filter((s) => typeof s === "string" && s);
+    if (stop.length > 0) out.stop = stop;
+  }
+  if (Array.isArray(body.tools)) {
+    const tools = [];
+    for (const tool of body.tools) {
+      if (!tool || typeof tool !== "object" || typeof tool.name !== "string" || !tool.name) continue;
+      tools.push({
+        type: "function",
+        function: {
+          name: tool.name,
+          description: typeof tool.description === "string" ? tool.description : "",
+          parameters: tool.input_schema && typeof tool.input_schema === "object" && !Array.isArray(tool.input_schema)
+            ? tool.input_schema
+            : { type: "object", properties: {} },
+        },
+      });
+    }
+    if (tools.length > 0) out.tools = tools;
+  }
+  if (body.tool_choice && typeof body.tool_choice === "object" && !Array.isArray(body.tool_choice)) {
+    const tc = body.tool_choice;
+    if (tc.type === "auto") out.tool_choice = "auto";
+    else if (tc.type === "any") out.tool_choice = "required";
+    else if (tc.type === "none") out.tool_choice = "none";
+    else if (tc.type === "tool" && typeof tc.name === "string" && tc.name) {
+      out.tool_choice = { type: "function", function: { name: tc.name } };
+    }
+  } else if (typeof body.tool_choice === "string" && ["auto", "none", "required"].includes(body.tool_choice)) {
+    out.tool_choice = body.tool_choice;
+  }
+  if (body.stream === true) out.stream = true;
+  return { ok: true, value: out };
+}
+
+function mapOpenAiFinishReason(finishReason) {
+  switch (finishReason) {
+    case "stop":
+      return "end_turn";
+    case "tool_calls":
+      return "tool_use";
+    case "length":
+      return "max_tokens";
+    default:
+      return "end_turn";
+  }
+}
+
+/** Translate an OpenAI Chat Completions JSON response into an Anthropic Messages response. */
+export function translateOpenAiChatCompletionToAnthropic(body, modelHint = "") {
+  const choice = Array.isArray(body?.choices) && body.choices.length > 0 ? body.choices[0] : null;
+  const message = choice?.message && typeof choice.message === "object" ? choice.message : {};
+  const content = [];
+  if (typeof message.content === "string" && message.content) {
+    content.push({ type: "text", text: message.content });
+  } else if (Array.isArray(message.content)) {
+    for (const part of message.content) {
+      if (part && typeof part === "object" && part.type === "text" && typeof part.text === "string" && part.text) {
+        content.push({ type: "text", text: part.text });
+      }
+    }
+  }
+  for (const tc of Array.isArray(message.tool_calls) ? message.tool_calls : []) {
+    if (!tc || typeof tc !== "object") continue;
+    let input = {};
+    if (typeof tc.function?.arguments === "string") {
+      try {
+        input = JSON.parse(tc.function.arguments);
+      } catch {
+        input = { _raw: tc.function.arguments };
+      }
+    } else if (tc.function?.arguments && typeof tc.function.arguments === "object") {
+      input = tc.function.arguments;
+    }
+    content.push({
+      type: "tool_use",
+      id: typeof tc.id === "string" && tc.id ? tc.id : `call_${randomBytes(6).toString("hex")}`,
+      name: String(tc.function?.name ?? ""),
+      input,
+    });
+  }
+  const usage = body?.usage && typeof body.usage === "object" ? body.usage : {};
+  const id = typeof body?.id === "string" && body.id ? body.id : `chatcmpl_${randomBytes(8).toString("hex")}`;
+  return {
+    id,
+    type: "message",
+    role: "assistant",
+    model: typeof body?.model === "string" && body.model ? body.model : String(modelHint || ""),
+    content,
+    stop_reason: mapOpenAiFinishReason(choice?.finish_reason),
+    usage: {
+      input_tokens: Number.isFinite(Number(usage.prompt_tokens)) ? Math.max(0, Math.trunc(Number(usage.prompt_tokens))) : 0,
+      output_tokens: Number.isFinite(Number(usage.completion_tokens)) ? Math.max(0, Math.trunc(Number(usage.completion_tokens))) : 0,
+    },
+  };
+}
+
+export function serializeAnthropicSseEvent(event, data) {
+  return `event: ${event}\ndata: ${JSON.stringify(data)}\n\n`;
+}
+
+/**
+ * Transform an OpenAI Chat Completions SSE stream into Anthropic Messages SSE events.
+ * Unknown/malformed chunks are dropped safely; the stream always terminates with
+ * content_block_stop/message_delta/message_stop (or an error event) without crashing.
+ */
+export function createOpenAiToAnthropicSseTransform({ model = "", messageId = "" } = {}) {
+  const msgId = messageId || `msg_${randomBytes(8).toString("hex")}`;
+  let buffer = "";
+  let started = false;
+  let done = false;
+  let textBlockOpen = false;
+  let textBlockIndex = 0;
+  let nextIndex = 0;
+  let stopSent = false;
+  let outputTokens = 0;
+  const toolBlocks = new Map();
+
+  const pushEvent = (stream, event, data) => {
+    stream.push(serializeAnthropicSseEvent(event, data));
+  };
+
+  const ensureStarted = (controller) => {
+    if (started) return;
+    started = true;
+    pushEvent(controller, "message_start", {
+      type: "message_start",
+      message: {
+        id: msgId,
+        type: "message",
+        role: "assistant",
+        model,
+        content: [],
+        stop_reason: null,
+        stop_sequence: null,
+        usage: { input_tokens: 0, output_tokens: 0 },
+      },
+    });
+  };
+
+  const openTextBlock = (controller) => {
+    if (textBlockOpen) return;
+    ensureStarted(controller);
+    textBlockIndex = nextIndex;
+    nextIndex += 1;
+    textBlockOpen = true;
+    pushEvent(controller, "content_block_start", {
+      type: "content_block_start",
+      index: textBlockIndex,
+      content_block: { type: "text", text: "" },
+    });
+  };
+
+  const closeTextBlock = (controller) => {
+    if (!textBlockOpen) return;
+    textBlockOpen = false;
+    pushEvent(controller, "content_block_stop", { type: "content_block_stop", index: textBlockIndex });
+  };
+
+  const ensureToolBlock = (controller, idx, tcId, name) => {
+    if (toolBlocks.has(idx)) return toolBlocks.get(idx);
+    ensureStarted(controller);
+    const block = { id: tcId || `call_${randomBytes(6).toString("hex")}`, name: String(name || ""), open: true, index: nextIndex };
+    nextIndex += 1;
+    toolBlocks.set(idx, block);
+    pushEvent(controller, "content_block_start", {
+      type: "content_block_start",
+      index: block.index,
+      content_block: { type: "tool_use", id: block.id, name: block.name, input: {} },
+    });
+    return block;
+  };
+
+  const closeToolBlocks = (controller) => {
+    for (const block of toolBlocks.values()) {
+      if (!block.open) continue;
+      block.open = false;
+      pushEvent(controller, "content_block_stop", { type: "content_block_stop", index: block.index });
+    }
+  };
+
+  const sendStop = (controller, stopReason) => {
+    if (stopSent) return;
+    stopSent = true;
+    pushEvent(controller, "message_delta", {
+      type: "message_delta",
+      delta: { stop_reason: stopReason, stop_sequence: null },
+      usage: { output_tokens: outputTokens },
+    });
+  };
+
+  const finish = (controller) => {
+    if (done) return;
+    done = true;
+    ensureStarted(controller);
+    closeTextBlock(controller);
+    closeToolBlocks(controller);
+    sendStop(controller, "end_turn");
+    pushEvent(controller, "message_stop", { type: "message_stop" });
+  };
+
+  const fail = (controller, message) => {
+    if (done) return;
+    done = true;
+    ensureStarted(controller);
+    closeTextBlock(controller);
+    closeToolBlocks(controller);
+    pushEvent(controller, "error", {
+      type: "error",
+      error: { type: "api_error", message: sanitizeText(message, 300) },
+    });
+  };
+
+  const processChunk = (controller, obj) => {
+    if (!obj || typeof obj !== "object" || Array.isArray(obj)) return;
+    if (obj.error && typeof obj.error === "object") {
+      fail(controller, obj.error.message || "upstream stream error");
+      return;
+    }
+    if (obj.usage && typeof obj.usage === "object") {
+      const completionTokens = Number(obj.usage.completion_tokens);
+      if (Number.isFinite(completionTokens) && completionTokens > 0) outputTokens = Math.trunc(completionTokens);
+    }
+    const choices = Array.isArray(obj.choices) ? obj.choices : [];
+    for (const choice of choices) {
+      if (!choice || typeof choice !== "object") continue;
+      const delta = choice.delta && typeof choice.delta === "object" ? choice.delta : {};
+      if (typeof delta.content === "string" && delta.content) {
+        openTextBlock(controller);
+        pushEvent(controller, "content_block_delta", {
+          type: "content_block_delta",
+          index: textBlockIndex,
+          delta: { type: "text_delta", text: delta.content },
+        });
+      }
+      if (Array.isArray(delta.tool_calls)) {
+        for (const tc of delta.tool_calls) {
+          if (!tc || typeof tc !== "object") continue;
+          const idx = Number.isFinite(Number(tc.index)) ? Number(tc.index) : 0;
+          const block = ensureToolBlock(controller, idx, tc.id, tc.function?.name);
+          const args = tc.function?.arguments;
+          if (typeof args === "string" && args) {
+            pushEvent(controller, "content_block_delta", {
+              type: "content_block_delta",
+              index: block.index,
+              delta: { type: "input_json_delta", partial_json: args },
+            });
+          }
+        }
+      }
+      if (typeof choice.finish_reason === "string" && choice.finish_reason) {
+        ensureStarted(controller);
+        closeTextBlock(controller);
+        closeToolBlocks(controller);
+        sendStop(controller, mapOpenAiFinishReason(choice.finish_reason));
+      }
+    }
+  };
+
+  const processLine = (controller, rawLine) => {
+    const line = rawLine.trim();
+    if (!line.startsWith("data:")) return;
+    const payload = line.slice(5).trim();
+    if (!payload) return;
+    if (payload === "[DONE]") {
+      finish(controller);
+      return;
+    }
+    let obj = null;
+    try {
+      obj = JSON.parse(payload);
+    } catch {
+      return;
+    }
+    processChunk(controller, obj);
+  };
+
+  return new Transform({
+    transform(chunk, _enc, callback) {
+      try {
+        buffer += chunk.toString("utf8");
+        const parts = buffer.split(/\r?\n/);
+        buffer = parts.pop() ?? "";
+        let completeEvent = false;
+        for (const line of parts) {
+          if (line.trim() === "") {
+            completeEvent = true;
+            continue;
+          }
+          processLine(this, line);
+        }
+        void completeEvent;
+        callback();
+      } catch (err) {
+        fail(this, String(err?.message || err));
+        callback();
+      }
+    },
+    flush(callback) {
+      try {
+        if (buffer) {
+          for (const line of buffer.split(/\r?\n/)) {
+            if (line.trim()) processLine(this, line);
+          }
+          buffer = "";
+        }
+        if (!done) finish(this);
+        callback();
+      } catch (err) {
+        fail(this, String(err?.message || err));
+        callback();
+      }
+    },
+  });
+}
+
+/** Map an OpenAI error type onto the closest Anthropic error type. */
+export function mapOpenAiErrorType(typeRaw) {
+  const type = String(typeRaw || "").toLowerCase();
+  if (type.includes("rate") && type.includes("limit")) return "rate_limit";
+  if (type.includes("insufficient") || type.includes("quota")) return "quota_exceeded";
+  if (type.includes("invalid_request")) return "invalid_request_error";
+  if (type.includes("auth")) return "authentication_error";
+  if (type.includes("permission") || type.includes("forbidden")) return "permission_error";
+  if (type.includes("not_found")) return "not_found_error";
+  return "api_error";
 }
 
 function quotaKeyDigest(key) {
@@ -1089,6 +2069,9 @@ export function parseArgs(argv, env = process.env) {
       }
     })(),
     harnessFilter: "",
+    configPath: typeof env.PERSONAL_PIN_CONFIG === "string" ? env.PERSONAL_PIN_CONFIG.trim() : "",
+    syncAccountsRoot: "",
+    syncDryRun: false,
     modelsSync: false,
     modelsClear: false,
     modelsReplace: false,
@@ -1209,6 +2192,22 @@ export function parseArgs(argv, env = process.env) {
         throw new Error(`Invalid --harness "${sanitizeText(rawHarness, 64)}". Valid harnesses: ${HARNESS_IDS.join(", ")}.`);
       }
       args.harnessFilter = normalizeHarnessId(rawHarness);
+    } else if (a === "--config") {
+      const rawConfigPath = requireFlagValue(a, i).trim();
+      i += 1;
+      if (!rawConfigPath || /[\x00-\x1f\x7f]/.test(rawConfigPath) || rawConfigPath.startsWith("-")) {
+        throw new Error("Invalid --config path: value must be a non-empty YAML file path.");
+      }
+      args.configPath = rawConfigPath;
+    } else if (a === "--accounts-root") {
+      const rawRoot = requireFlagValue(a, i).trim();
+      i += 1;
+      if (!rawRoot || /[\x00-\x1f\x7f]/.test(rawRoot) || rawRoot.startsWith("-")) {
+        throw new Error("Invalid --accounts-root path: value must be a non-empty directory path.");
+      }
+      args.syncAccountsRoot = rawRoot;
+    } else if (a === "--dry-run") {
+      args.syncDryRun = true;
     } else if (a === "--sync") {
       args.modelsSync = true;
     } else if (a === "--clear") {
@@ -1321,6 +2320,9 @@ export function parseArgs(argv, env = process.env) {
   }
   if (args.harnessFilter && args.cmd !== "accounts" && args.cmd !== "failover" && args.cmd !== "help") {
     throw new Error('Flag --harness is only valid with "accounts" or "failover".');
+  }
+  if ((args.syncAccountsRoot || args.syncDryRun) && args.cmd !== "sync-ai-harness" && args.cmd !== "help") {
+    throw new Error('Flags --accounts-root and --dry-run are only valid with "sync-ai-harness".');
   }
   return args;
 }
@@ -2335,7 +3337,12 @@ export function classifyRoute(host, method, rawPath, cfg) {
     return "inference";
   }
   const hasCustomInference = Boolean(typeof cfg?.inferenceUrl === "string" && cfg.inferenceUrl.trim());
-  if (hasCustomInference && isReadMethod && (path === "/v1/models" || path.startsWith("/v1/models/"))) {
+  const hasUnifiedModels = Boolean(cfg?.unifiedModelsEnabled);
+  if (
+    (hasCustomInference || hasUnifiedModels) &&
+    isReadMethod &&
+    (path === "/v1/models" || path.startsWith("/v1/models/"))
+  ) {
     return "inference";
   }
   if (isFilesApiPath(path)) {
@@ -3494,6 +4501,41 @@ export async function createPinServer(cfg, deps = {}) {
     liveCfg.allowPrivateInference || envObj.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
   );
   liveCfg.allowPrivateInference = allowPrivateInference;
+
+  // Local YAML config (outside the repo): supplies the pinned account, failover knobs,
+  // accountsRoot, and per-harness endpoints/model catalogs for multi-harness routing.
+  const localConfigRaw =
+    deps.localConfig !== undefined
+      ? deps.localConfig
+      : (() => {
+          const explicit = deps.configPath || cfg.configPath || envObj[LOCAL_CONFIG_ENV_VAR] || "";
+          const resolved = resolveLocalConfigPath(envObj, explicit);
+          const loaded = readLocalConfigFile(resolved);
+          if (loaded.error) {
+            throw new Error(`Invalid local config YAML at ${sanitizeText(resolved, 160)}: ${loaded.error}`);
+          }
+          return loaded.raw;
+        })();
+  const localConfig = localConfigRaw ? normalizeLocalConfig(localConfigRaw) : null;
+  if (localConfig) {
+    if (!liveCfg.accountExplicit && localConfig.account) {
+      liveCfg.account = localConfig.account;
+    }
+    if (!liveCfg.emailExplicit && localConfig.email) {
+      liveCfg.email = localConfig.email;
+    }
+    if (!liveCfg.quotaFailoverExplicit && typeof localConfig.quotaFailover === "boolean") {
+      liveCfg.quotaFailover = localConfig.quotaFailover;
+    }
+    if (!liveCfg.quotaFailoverCooldownExplicit && localConfig.quotaFailoverCooldownMs) {
+      liveCfg.quotaFailoverCooldownMs = localConfig.quotaFailoverCooldownMs;
+    }
+  }
+  const harnessConfigs = localConfig && localConfig.harnesses ? localConfig.harnesses : {};
+  const hasHarnessConfigs = Object.keys(harnessConfigs).length > 0;
+  const unifiedCatalog = buildUnifiedModelCatalog(harnessConfigs);
+  liveCfg.unifiedModelsEnabled = unifiedCatalog.length > 0;
+
   liveCfg.inferenceAuthHeader = normalizeInferenceAuthHeader(liveCfg.inferenceAuthHeader);
   liveCfg.inferenceApiKeyEnv = normalizeInferenceApiKeyEnv(liveCfg.inferenceApiKeyEnv);
   liveCfg.inferenceApiKeyFile = normalizeInferenceApiKeyFile(liveCfg.inferenceApiKeyFile);
@@ -3520,7 +4562,11 @@ export async function createPinServer(cfg, deps = {}) {
       )
     : [];
 
-  const accountsRoot = deps.accountsRoot || envObj.PERSONAL_PIN_ACCOUNTS_ROOT || resolveAccountsRoot(envObj);
+  const accountsRoot =
+    deps.accountsRoot ||
+    envObj.PERSONAL_PIN_ACCOUNTS_ROOT ||
+    (localConfig && localConfig.accountsRoot ? expandHomePath(localConfig.accountsRoot, envObj) : "") ||
+    resolveAccountsRoot(envObj);
   const legacyClaudeAccountsDir = deps.accountsBaseDir || envObj.PERSONAL_PIN_ACCOUNTS_DIR || envObj.CLAUDE_ACCOUNTS_DIR || resolveAccountsDir(envObj);
 
   const apiLeaf = ensureLeafCertForHost("api.anthropic.com", certDir, caCertPath, caKeyPath);
@@ -3552,12 +4598,17 @@ export async function createPinServer(cfg, deps = {}) {
     counts: {
       inference: 0,
       inference_custom: 0,
+      inference_routed: 0,
       artifacts: 0,
       artifacts_read: 0,
       artifacts_blocked: 0,
       rc: 0,
       rc_worker: 0,
       pass: 0,
+    },
+    harnessRouting: {
+      requests: 0,
+      byHarness: { claude: 0, codex: 0, kimi: 0, agy: 0 },
     },
     artifactReadFallback: {
       attempts: 0,
@@ -3671,6 +4722,10 @@ export async function createPinServer(cfg, deps = {}) {
     for (const conn of liveHarnessAccounts) {
       if (normalizeHarnessId(conn.harness) !== harness) continue;
       addEntry(String(conn.account), "registered", conn.credsPath);
+    }
+    const configAccounts = harnessConfigs[harness]?.accounts || [];
+    for (const name of configAccounts) {
+      addEntry(String(name), "config");
     }
 
     const accounts = [];
@@ -4062,6 +5117,345 @@ export async function createPinServer(cfg, deps = {}) {
     return loadInferenceApiKey(liveCfg, deps.env || process.env);
   }
 
+  /* ----- Multi-harness inference routing (YAML-configured harnesses) ------- */
+
+  const harnessAgents = new Map();
+  function getHarnessAgent(endpoint) {
+    const key = `${endpoint.protocol}//${endpoint.host}:${endpoint.port}`;
+    if (harnessAgents.has(key)) return harnessAgents.get(key);
+    const agent = createManagedAgent(endpoint.protocol === "https:" ? https.Agent : http.Agent, (_opts, ac) =>
+      connectCustomInferenceSocket(
+        endpoint,
+        {
+          allowPrivate: allowPrivateInference,
+          caList: customInferenceCaList,
+          dnsLookupFn: customInferenceDnsLookup,
+          upstreamHostMap,
+        },
+        ac.signal,
+      ),
+    );
+    harnessAgents.set(key, agent);
+    return agent;
+  }
+
+  function resolveHarnessCredsPath(harness, account) {
+    const registered = liveHarnessAccounts.find(
+      (conn) => normalizeHarnessId(conn.harness) === harness && String(conn.account) === account,
+    );
+    if (registered?.credsPath) return registered.credsPath;
+    return harnessCredentialPath(harness, account, accountsRoot);
+  }
+
+  function dispatchHarnessAttempt({ endpoint, method, targetPath, headers, body, wantsStream, protocol, routeModel, res, isClosed }) {
+    return new Promise((resolve) => {
+      if (isClosed() || res.headersSent) {
+        resolve({ kind: "closed" });
+        return;
+      }
+      let reqSettled = false;
+      let upstreamResRef = null;
+      const settle = (result) => {
+        if (reqSettled) return;
+        reqSettled = true;
+        res.removeListener("error", onResError);
+        res.removeListener("close", onResClose);
+        resolve(result);
+      };
+      const onResError = () => {
+        if (upstreamResRef && !upstreamResRef.destroyed) upstreamResRef.destroy();
+        if (!upstreamReq.destroyed) upstreamReq.destroy();
+        settle({ kind: "closed" });
+      };
+      const onResClose = () => {
+        if (reqSettled) return;
+        if (upstreamResRef && !upstreamResRef.destroyed) upstreamResRef.destroy();
+        if (!upstreamReq.destroyed) upstreamReq.destroy();
+        settle({ kind: "closed" });
+      };
+      res.on("error", onResError);
+      res.on("close", onResClose);
+
+      const agent = getHarnessAgent(endpoint);
+      const transport = endpoint.protocol === "https:" ? https : http;
+      const upstreamReq = transport.request(
+        {
+          hostname: endpoint.hostname,
+          port: endpoint.port,
+          path: targetPath,
+          method,
+          headers,
+          agent,
+          noDelay: true,
+        },
+        (upstreamRes) => {
+          upstreamResRef = upstreamRes;
+          if (isClosed() || res.headersSent) {
+            upstreamRes.destroy();
+            settle({ kind: "closed" });
+            return;
+          }
+          const statusCode = upstreamRes.statusCode || 502;
+          if (statusCode < 200 || statusCode >= 300) {
+            readUpstreamBody(upstreamRes, MAX_RETRY_BODY_BYTES).then(
+              (buf) => settle({ kind: "captured", statusCode, headers: upstreamRes.headers, body: buf }),
+              () => settle({ kind: "read_error" }),
+            );
+            return;
+          }
+          if (protocol === "openai" && !wantsStream) {
+            readUpstreamBody(upstreamRes, MAX_CUSTOM_INFERENCE_BODY_BYTES).then(
+              (buf) => settle({ kind: "json", statusCode, headers: upstreamRes.headers, body: buf }),
+              () => settle({ kind: "read_error" }),
+            );
+            return;
+          }
+          if (wantsStream) upstreamReq.setTimeout(0);
+          if (protocol === "openai") {
+            res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+            const transform = createOpenAiToAnthropicSseTransform({ model: routeModel });
+            upstreamRes.pipe(transform).pipe(res);
+          } else {
+            res.writeHead(statusCode, sanitizeResponseHeaders(upstreamRes.headers));
+            upstreamRes.pipe(res);
+          }
+          upstreamRes.once("end", () => settle({ kind: "piped", statusCode }));
+          upstreamRes.once("error", () => {
+            if (!res.destroyed) res.destroy();
+            settle({ kind: "piped_error", statusCode });
+          });
+          upstreamRes.once("close", () => {
+            if (reqSettled) return;
+            if (upstreamRes.complete) {
+              if (!res.writableEnded && !res.destroyed) res.end();
+              settle({ kind: "piped", statusCode });
+            } else {
+              if (!res.destroyed) res.destroy();
+              settle({ kind: "piped_error", statusCode });
+            }
+          });
+        },
+      );
+
+      if (!wantsStream) {
+        upstreamReq.setTimeout(UPSTREAM_IDLE_TIMEOUT_MS, () => {
+          upstreamReq.destroy(new Error("personal_pin_harness_timeout"));
+        });
+      } else {
+        upstreamReq.setTimeout(0);
+      }
+      upstreamReq.on("error", (err) => {
+        if (reqSettled) return;
+        settle({ kind: "request_error", err });
+      });
+      upstreamReq.once("close", () => {
+        if (!reqSettled && !upstreamResRef) {
+          settle({ kind: "request_error", err: new Error("personal_pin_harness_upstream_closed") });
+        }
+      });
+      upstreamReq.end(body);
+    });
+  }
+
+  /**
+   * Route an Anthropic Messages request to a YAML-configured non-Claude harness:
+   * translate the protocol when needed, rotate across the harness's connected
+   * accounts on quota exhaustion (failover), and translate the response back.
+   * Remote Control and Artifacts stay pinned to the configured Claude account.
+   */
+  async function handleMultiHarnessInference(route, parsedPayload, ctx) {
+    const { req, res, method, path, cleanPath } = ctx;
+    const harness = route.harness;
+    const harnessCfg = harnessConfigs[harness] || {};
+    const protocol = harnessCfg.protocol || HARNESS_PROTOCOL_DEFAULTS[harness] || "anthropic";
+    const isClosed = () => res.destroyed || res.writableEnded;
+
+    const sendErr = (statusCode, errorType, message) => {
+      if (isClosed() || res.headersSent) return;
+      res.writeHead(statusCode, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ type: "error", error: { type: errorType, message } }));
+    };
+
+    stats.counts.inference_routed = (stats.counts.inference_routed || 0) + 1;
+    stats.harnessRouting.requests += 1;
+    stats.harnessRouting.byHarness[harness] = (stats.harnessRouting.byHarness[harness] || 0) + 1;
+
+    let endpoint = null;
+    try {
+      endpoint = parseInferenceEndpoint(harnessCfg.endpoint || "", {
+        proxyPort: liveCfg.port,
+        allowPrivate: allowPrivateInference,
+      });
+    } catch (err) {
+      logFn(sanitizeText(`harness_inference invalid_endpoint harness=${harness} err=${err?.message || err}`, 300));
+      sendErr(503, "configuration_error", `Invalid endpoint configured for harness "${harness}".`);
+      return;
+    }
+    if (!endpoint) {
+      sendErr(
+        503,
+        "configuration_error",
+        `No endpoint configured for harness "${harness}" (set harnesses.${harness}.endpoint in the local YAML config).`,
+      );
+      return;
+    }
+    const isCountTokens =
+      cleanPath === "/v1/messages/count_tokens" || cleanPath.startsWith("/v1/messages/count_tokens/");
+    if (isCountTokens && protocol === "openai") {
+      sendErr(
+        400,
+        "request_not_supported",
+        `POST /v1/messages/count_tokens is not supported for OpenAI-compatible harness "${harness}".`,
+      );
+      return;
+    }
+
+    let targetPayload;
+    if (protocol === "openai") {
+      const translated = translateAnthropicMessagesToOpenAi({ ...parsedPayload, model: route.model });
+      if (!translated.ok) {
+        sendErr(400, "invalid_request_error", `Failed to translate request for harness "${harness}": ${translated.error}`);
+        return;
+      }
+      targetPayload = translated.value;
+    } else {
+      targetPayload = { ...parsedPayload, model: route.model };
+    }
+    const wantsStream = targetPayload.stream === true || isSseRequest(path, req.headers, method);
+    if (wantsStream && protocol === "openai") targetPayload.stream = true;
+    const targetBody = Buffer.from(JSON.stringify(targetPayload), "utf8");
+    const targetPath =
+      protocol === "openai"
+        ? joinInferenceTargetPath(endpoint.pathname, "/chat/completions")
+        : joinInferenceTargetPath(endpoint.pathname, path);
+
+    const at = nowFn();
+    const pool = buildHarnessPool(harness, at);
+    const st = getHarnessState(harness);
+    const ordered = [];
+    const seen = new Set();
+    const pushCand = (name) => {
+      if (!name || seen.has(name)) return;
+      const entry = pool.accounts.find((a) => a.account === name);
+      if (!entry || !entry.credsOk || entry.status !== "active") return;
+      seen.add(name);
+      ordered.push(entry);
+    };
+    pushCand(st.activeAccount);
+    for (const entry of pool.accounts) pushCand(entry.account);
+    if (ordered.length === 0) {
+      sendErr(503, "configuration_error", `No active connected accounts with readable credentials for harness "${harness}".`);
+      return;
+    }
+    // Automatic quota failover between the harness's accounts only applies when enabled;
+    // otherwise a single candidate is attempted and quota errors are returned unchanged.
+    const failoverEnabled = Boolean(liveCfg.quotaFailover);
+    const candidates = failoverEnabled ? ordered : ordered.slice(0, 1);
+
+    const replayHarnessError = (result) => {
+      if (isClosed() || res.headersSent) return;
+      let bodyBuffer = result.body;
+      if (protocol === "openai") {
+        let parsedBody = null;
+        try {
+          parsedBody = JSON.parse(result.body.toString("utf8"));
+        } catch {
+          parsedBody = null;
+        }
+        const message = parsedBody?.error?.message || parsedBody?.message || "upstream error";
+        bodyBuffer = Buffer.from(
+          JSON.stringify({
+            error: { type: mapOpenAiErrorType(parsedBody?.error?.type), message: sanitizeText(message, 500) },
+          }),
+        );
+      }
+      res.writeHead(result.statusCode || 502, {
+        "Content-Type": "application/json",
+        "Content-Length": String(bodyBuffer.length),
+      });
+      res.end(bodyBuffer);
+    };
+
+    let lastQuotaResp = null;
+    let firstNetError = null;
+    for (const cand of candidates) {
+      if (isClosed()) return;
+      const credsPath = resolveHarnessCredsPath(harness, cand.account);
+      const token = readHarnessAccessToken(harness, credsPath);
+      if (!token) continue;
+      const headers = buildCustomInferenceHeaders(req.headers, {
+        endpoint,
+        key: token,
+        authHeader: harnessCfg.authHeader || "bearer",
+        contentLength: targetBody.length,
+      });
+      const result = await dispatchHarnessAttempt({
+        endpoint,
+        method,
+        targetPath,
+        headers,
+        body: targetBody,
+        wantsStream,
+        protocol,
+        routeModel: route.model,
+        res,
+        isClosed,
+      });
+      if (result.kind === "closed") return;
+      if (result.kind === "piped") {
+        if (st.activeAccount !== cand.account) {
+          recordRotation(harness, st.activeAccount, cand.account, "quota_failover", nowFn());
+        }
+        return;
+      }
+      if (result.kind === "json") {
+        if (st.activeAccount !== cand.account) {
+          recordRotation(harness, st.activeAccount, cand.account, "quota_failover", nowFn());
+        }
+        let parsedJson = null;
+        try {
+          parsedJson = JSON.parse(result.body.toString("utf8"));
+        } catch {
+          parsedJson = null;
+        }
+        const anthropicBody = translateOpenAiChatCompletionToAnthropic(parsedJson, route.model);
+        if (isClosed() || res.headersSent) return;
+        const bodyBuffer = Buffer.from(JSON.stringify(anthropicBody), "utf8");
+        res.writeHead(200, { "Content-Type": "application/json", "Content-Length": String(bodyBuffer.length) });
+        res.end(bodyBuffer);
+        return;
+      }
+      if (result.kind === "captured") {
+        const quotaHit = detectQuotaExhaustion(result.statusCode, result.headers, result.body);
+        if (quotaHit.hit) {
+          noteAccountCooldown(harness, cand.account, quotaHit.reason, quotaHit.retryAfterMs, nowFn());
+          lastQuotaResp = result;
+          continue;
+        }
+        replayHarnessError(result);
+        return;
+      }
+      if (result.kind === "request_error") {
+        if (!firstNetError) firstNetError = result.err;
+        continue;
+      }
+      if (result.kind === "read_error") {
+        if (!firstNetError) firstNetError = new Error("personal_pin_upstream_read_error");
+        continue;
+      }
+      return;
+    }
+    if (lastQuotaResp) {
+      replayHarnessError(lastQuotaResp);
+      return;
+    }
+    if (firstNetError) {
+      sendErr(502, "api_error", sanitizeText(String(firstNetError?.message || firstNetError), 200));
+      return;
+    }
+    sendErr(503, "configuration_error", `No usable credentials for harness "${harness}".`);
+  }
+
   function buildHealthSnapshot() {
     const activeStore = getAuthStore(liveCfg.account);
     const disk = activeStore.readDiskAuth(liveCfg.account);
@@ -4101,6 +5495,12 @@ export async function createPinServer(cfg, deps = {}) {
         keySource: customInferenceEndpoint ? keyInfo.source : "none",
       },
       quotaFailover: buildFailoverSnapshot(),
+      multiHarness: {
+        configuredHarnesses: HARNESS_IDS.filter((id) => harnessConfigs[id]),
+        catalogSize: unifiedCatalog.length,
+        routedRequests: stats.harnessRouting.requests,
+        byHarness: { ...stats.harnessRouting.byHarness },
+      },
       logFile,
     };
   }
@@ -4245,6 +5645,60 @@ export async function createPinServer(cfg, deps = {}) {
 
         const contentLenRaw = getHeaderValue(req.headers, "content-length").trim();
         const contentLen = contentLenRaw ? Number(contentLenRaw) : 0;
+
+        let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
+
+        // Unified multi-harness model catalog: serve GET /v1/models locally when harness
+        // model catalogs are configured (custom inference passthrough keeps precedence).
+        if (
+          kind === "inference" &&
+          method === "GET" &&
+          !customInferenceEndpoint &&
+          unifiedCatalog.length > 0 &&
+          (cleanPath === "/v1/models" || cleanPath.startsWith("/v1/models/"))
+        ) {
+          stats.counts.inference = (stats.counts.inference || 0) + 1;
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              data: unifiedCatalog.map((m) => ({ id: m.id, display_name: m.label, description: m.description })),
+            }),
+          );
+          return;
+        }
+
+        // Multi-harness model routing: inspect the JSON body model and route inference to a
+        // configured harness backend. RC/Artifacts are never touched by this branch.
+        if (kind === "inference" && hasHarnessConfigs && (method === "POST" || method === "PUT") && isJsonContentType(req.headers)) {
+          if (contentLenRaw === "" || (Number.isFinite(contentLen) && contentLen >= 0 && contentLen <= MAX_CUSTOM_INFERENCE_BODY_BYTES)) {
+            const inspectPlan = await readBoundedBody(req, MAX_CUSTOM_INFERENCE_BODY_BYTES, res);
+            if (!inspectPlan.ok || isResponseClosed()) return;
+            if (inspectPlan.buffered) {
+              let parsedPayload = null;
+              try {
+                parsedPayload = JSON.parse(inspectPlan.body.toString("utf8"));
+              } catch {
+                parsedPayload = null;
+              }
+              const parsedObj =
+                parsedPayload && typeof parsedPayload === "object" && !Array.isArray(parsedPayload) ? parsedPayload : null;
+              const route = parsedObj && typeof parsedObj.model === "string" ? parseHarnessModelRef(parsedObj.model, harnessConfigs) : null;
+              if (route && route.harness !== "claude") {
+                await handleMultiHarnessInference(route, parsedObj, { req, res, method, path, cleanPath });
+                return;
+              }
+              if (parsedObj && route) {
+                // claude/<model> prefix or alias: strip the prefix and continue with normal
+                // Anthropic inference routing (session account or Claude quota failover).
+                parsedObj.model = route.model;
+                bodyPlan = { ok: true, buffered: true, body: Buffer.from(JSON.stringify(parsedObj), "utf8"), prefixChunks: [] };
+              } else {
+                bodyPlan = { ok: true, buffered: true, body: inspectPlan.body, prefixChunks: [] };
+              }
+            }
+            // Oversized chunked body: fall through without inspection (legacy behavior).
+          }
+        }
 
         if (kind === "inference" && customInferenceEndpoint) {
           stats.counts.inference_custom = (stats.counts.inference_custom || 0) + 1;
@@ -4452,7 +5906,6 @@ export async function createPinServer(cfg, deps = {}) {
           kind === "artifacts" && method === "POST" && isArtifactsMcpRpcPath(host, cleanPath);
         const couldUseReadFallback = readFallbackEnabled && (isArtifactReadRoute || isArtifactRpcPostRoute);
 
-        let bodyPlan = { ok: true, buffered: false, body: null, prefixChunks: [] };
         let bodyPreBuffered = false;
         if (reqMode === "read-only" && isArtifactRpcPostRoute) {
           if (contentLenRaw !== "" && (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_RETRY_BODY_BYTES)) {
@@ -4486,7 +5939,7 @@ export async function createPinServer(cfg, deps = {}) {
           !sse &&
           !(Number.isFinite(contentLen) && contentLen > MAX_RETRY_BODY_BYTES);
 
-        if (!bodyPreBuffered && wantBufferForRetry) {
+        if (!bodyPreBuffered && !bodyPlan.buffered && wantBufferForRetry) {
           bodyPlan = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
           if (!bodyPlan.ok || isResponseClosed()) return;
         }
@@ -4794,13 +6247,18 @@ export async function createPinServer(cfg, deps = {}) {
         if (kind === "inference" && !customInferenceEndpoint && liveCfg.quotaFailover) {
           const failoverHandled = await (async () => {
             if (isResponseClosed() || res.headersSent) return true;
-            if (contentLenRaw !== "" && (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_RETRY_BODY_BYTES)) {
-              return false; // body too large to replay safely: keep legacy pass-through
+            let foBody;
+            if (bodyPlan.buffered) {
+              foBody = bodyPlan; // already inspected/buffered by multi-harness routing above
+            } else {
+              if (contentLenRaw !== "" && (!Number.isFinite(contentLen) || contentLen < 0 || contentLen > MAX_RETRY_BODY_BYTES)) {
+                return false; // body too large to replay safely: keep legacy pass-through
+              }
+              foBody = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
+              if (isResponseClosed()) return true;
+              if (!foBody.ok) return true;
+              if (!foBody.buffered) return false; // oversized: legacy pass-through
             }
-            const foBody = await readBoundedBody(req, MAX_RETRY_BODY_BYTES, res);
-            if (isResponseClosed()) return true;
-            if (!foBody.ok) return true;
-            if (!foBody.buffered) return false; // oversized: legacy pass-through
 
             const at = nowFn();
             const pool = buildHarnessPool("claude", at);
@@ -5244,7 +6702,8 @@ export async function createPinServer(cfg, deps = {}) {
       if (
         cleanUrl === "/__personal_pin_health" ||
         cleanUrl === "/__personal_pin_config" ||
-        cleanUrl === "/__personal_pin_accounts"
+        cleanUrl === "/__personal_pin_accounts" ||
+        cleanUrl === "/__personal_pin_models"
       ) {
         const portNow = actualPort();
         if (!isAllowedLocalControlHost(req.headers.host, portNow)) {
@@ -5278,6 +6737,24 @@ export async function createPinServer(cfg, deps = {}) {
         if (req.method === "GET" && cleanUrl === "/__personal_pin_accounts") {
           res.writeHead(200, respHeaders);
           res.end(JSON.stringify({ ok: true, port: actualPort(), quotaFailover: buildFailoverSnapshot({ full: true }) }));
+          return;
+        }
+
+        if (req.method === "GET" && cleanUrl === "/__personal_pin_models") {
+          res.writeHead(200, respHeaders);
+          res.end(
+            JSON.stringify({
+              ok: true,
+              port: actualPort(),
+              models: unifiedCatalog,
+              harnesses: HARNESS_IDS.filter((id) => harnessConfigs[id]).map((id) => ({
+                harness: id,
+                protocol: harnessConfigs[id].protocol || HARNESS_PROTOCOL_DEFAULTS[id],
+                endpointConfigured: Boolean(harnessConfigs[id].endpoint),
+                models: (harnessConfigs[id].models || []).map((m) => m.id),
+              })),
+            }),
+          );
           return;
         }
 
@@ -5534,6 +7011,10 @@ export async function createPinServer(cfg, deps = {}) {
     directUpstreamAgent.destroy();
     proxiedUpstreamAgent.destroy();
     if (customInferenceAgent) customInferenceAgent.destroy();
+    for (const agent of harnessAgents.values()) {
+      agent.destroy();
+    }
+    harnessAgents.clear();
     mitmHttpsServer.closeAllConnections?.();
     proxyServer.closeAllConnections?.();
     await Promise.all([
@@ -5984,6 +7465,28 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
   const callerEnv = opts.env || process.env;
   try {
     const effectiveCfg = mergeSavedConfig(cfg, configFile);
+    // Local YAML config supplies non-explicit account/failover knobs to the spawned daemon.
+    const localConfigEffective = (() => {
+      try {
+        return loadServerLocalConfig({ configPath: effectiveCfg.configPath || "", env: callerEnv });
+      } catch {
+        return null; // malformed YAML surfaces as a daemon start failure below
+      }
+    })();
+    if (localConfigEffective) {
+      if (!effectiveCfg.accountExplicit && localConfigEffective.account) {
+        effectiveCfg.account = localConfigEffective.account;
+      }
+      if (!effectiveCfg.emailExplicit && localConfigEffective.email) {
+        effectiveCfg.email = localConfigEffective.email;
+      }
+      if (!effectiveCfg.quotaFailoverExplicit && typeof localConfigEffective.quotaFailover === "boolean") {
+        effectiveCfg.quotaFailover = localConfigEffective.quotaFailover;
+      }
+      if (!effectiveCfg.quotaFailoverCooldownExplicit && localConfigEffective.quotaFailoverCooldownMs) {
+        effectiveCfg.quotaFailoverCooldownMs = localConfigEffective.quotaFailoverCooldownMs;
+      }
+    }
     const allowPrivateEffective = Boolean(
       effectiveCfg.allowPrivateInference || callerEnv.PERSONAL_PIN_ALLOW_PRIVATE_INFERENCE === "1",
     );
@@ -6205,6 +7708,9 @@ export async function ensureRunning(cfg, forceRestart = false, opts = {}) {
     }
     for (const conn of effectiveCfg.harnessAccounts || []) {
       spawnArgs.push("--harness-accounts", `${conn.harness}:${conn.account}=${conn.credsPath}`);
+    }
+    if (effectiveCfg.configPath) {
+      spawnArgs.push("--config", effectiveCfg.configPath);
     }
 
     const child = spawn(process.execPath, spawnArgs, {
@@ -6431,7 +7937,9 @@ function formatHelp() {
     "  personal-pin json                Ensure daemon is running and print health JSON",
     "  personal-pin accounts [--json]   List multi-harness account connections (never exposes secrets)",
     "  personal-pin failover [--json]   Show quota failover state, rotations, and resume hints",
-    "  personal-pin models [options]    List custom endpoint models or sync/clear Claude /model picker options",
+    "  personal-pin sync-ai-harness [--accounts-root <dir>] [--config <path>] [--dry-run] [--json]",
+    "                                   Discover logged-in harness accounts and update the local YAML config (never writes secrets)",
+    "  personal-pin models [options]    List the unified multi-harness model catalog or sync/clear Claude /model picker options",
     "  personal-pin trust-ca [--json]   Ensure local CA exists and show Node/OS trust setup instructions",
     "  personal-pin serve               Run the proxy daemon in the foreground",
     "  personal-pin help | --help       Show this help message",
@@ -6460,6 +7968,9 @@ function formatHelp() {
     "  --no-quota-failover              Disable quota failover explicitly",
     "  --quota-failover-cooldown-ms <n> Default per-account cooldown after quota exhaustion (default: 300000)",
     "  --harness-accounts <spec>        Register a connection (harness:account=/abs/creds/path); repeatable",
+    "  --config <path>                  Local YAML config path (default: PERSONAL_PIN_CONFIG or ~/.config/personal-pin/config.yaml)",
+    "  --accounts-root <dir>            ai-harness accounts root override (sync-ai-harness)",
+    "  --dry-run                        Print the sync-ai-harness plan without writing files",
     "  --sync                          Sync discovered/specified custom models into Claude settings.json (models)",
     "  --clear                         Remove personal-pin custom model rows from Claude settings.json (models)",
     "  --replace                       Set modelPicker.replaceBuiltInOptions=true when syncing (models --sync)",
@@ -6485,6 +7996,7 @@ function formatHelp() {
     "  PERSONAL_PIN_QUOTA_FAILOVER_COOLDOWN_MS  Default failover cooldown in ms (default: 300000)",
     "  PERSONAL_PIN_ACCOUNTS_ROOT        ai-harness accounts root (<root>/<harness>/<account>)",
     "  PERSONAL_PIN_HARNESS_ACCOUNTS     Comma-separated harness:account=/abs/creds/path connections",
+    "  PERSONAL_PIN_CONFIG               Local YAML config path (default: ~/.config/personal-pin/config.yaml)",
     "  PERSONAL_PIN_UPSTREAM_CA_CERT         Optional custom CA certificate path",
     "  PERSONAL_PIN_UPSTREAM_CA_KEY          Optional custom CA private key path",
     "  NODE_EXTRA_CA_CERTS                   Set to the CA certificate path so Node.js/Claude Code trusts the standalone proxy CA",
@@ -7766,6 +9278,17 @@ export async function runModelsCommand(cfg, deps = {}) {
     hostLabel = endpoint.host;
   }
 
+  // Unified multi-harness catalog from the local YAML config takes precedence for listing.
+  let localCatalog = [];
+  try {
+    const localConfig = loadServerLocalConfig({ configPath: effectiveCfg.configPath || "", env });
+    if (localConfig && localConfig.harnesses) {
+      localCatalog = buildUnifiedModelCatalog(localConfig.harnesses);
+    }
+  } catch (err) {
+    throw new Error(err?.message || "Invalid local config YAML.");
+  }
+
   if (effectiveCfg.modelsList) {
     source = "explicit";
     const seen = new Set();
@@ -7775,6 +9298,14 @@ export async function runModelsCommand(cfg, deps = {}) {
       seen.add(id);
       models.push({ id, label: id, description: "" });
     }
+  } else if (localCatalog.length > 0) {
+    source = "local-config";
+    hostLabel = "multi-harness";
+    models = localCatalog.map((m) => ({
+      id: m.id,
+      label: m.label,
+      description: m.description ? `${m.description} [${m.harness}]` : `[${m.harness}]`,
+    }));
   } else {
     const fetched = await fetchCustomModels(effectiveCfg, deps);
     if (fetched.unsupported) {
@@ -7838,6 +9369,92 @@ export async function runModelsCommand(cfg, deps = {}) {
     }
   }
   return listPayload;
+}
+
+/**
+ * Discover logged-in ai-harness accounts and generate/update the local YAML config.
+ * Preserves manual customizations (endpoints, protocols, aliases, failover knobs) and
+ * NEVER writes tokens, cookies, or secrets (accounts are folder-name references only).
+ */
+export async function runSyncAiHarness(cfg = {}, deps = {}) {
+  const env = deps.env || process.env;
+  const writeOut = deps.writeOut || ((s) => process.stdout.write(s));
+  const jsonMode = Boolean(cfg.json);
+  const configPath = resolveLocalConfigPath(env, cfg.configPath || "");
+  const accountsRoot = resolve(
+    expandHomePath(cfg.syncAccountsRoot || env.PERSONAL_PIN_ACCOUNTS_ROOT || resolveAccountsRoot(env), env),
+  );
+
+  const discovered = {};
+  for (const harness of HARNESS_IDS) {
+    discovered[harness] = discoverHarnessAccounts(harness, accountsRoot).map((a) => a.account);
+  }
+
+  const existing = readLocalConfigFile(configPath);
+  if (existing.error) {
+    const errPayload = { ok: false, error: `Cannot read existing config: ${existing.error}`, configPath, accountsRoot };
+    if (jsonMode) writeOut(`${JSON.stringify(errPayload, null, 2)}\n`);
+    else writeOut(`[personal-pin] ${errPayload.error}\n`);
+    return errPayload;
+  }
+
+  const merged =
+    existing.raw && typeof existing.raw === "object" && !Array.isArray(existing.raw)
+      ? JSON.parse(JSON.stringify(existing.raw))
+      : {};
+  if (!merged.harnesses || typeof merged.harnesses !== "object" || Array.isArray(merged.harnesses)) {
+    merged.harnesses = {};
+  }
+  let accountsUpdated = 0;
+  for (const harness of HARNESS_IDS) {
+    const names = discovered[harness];
+    if (names.length === 0) continue;
+    const prev = merged.harnesses[harness];
+    const prevAccounts = Array.isArray(prev?.accounts) ? prev.accounts.filter((a) => typeof a === "string") : [];
+    if (prevAccounts.join("\0") !== names.join("\0")) accountsUpdated += 1;
+    merged.harnesses[harness] = { ...(prev && typeof prev === "object" ? prev : {}), accounts: names };
+  }
+  if (!existing.exists && !merged.accountsRoot) {
+    merged.accountsRoot = accountsRoot;
+  }
+
+  const changed = !existing.exists || stringifyYaml(existing.raw) !== stringifyYaml(merged);
+  const result = {
+    ok: true,
+    action: cfg.syncDryRun ? "dry-run" : changed ? "write" : "unchanged",
+    dryRun: Boolean(cfg.syncDryRun),
+    configPath,
+    accountsRoot,
+    changed,
+    accountsUpdated,
+    discovered,
+    secretFree: true,
+  };
+
+  if (cfg.syncDryRun) {
+    result.config = merged;
+  } else if (changed) {
+    const dir = dirname(configPath);
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    chmodSync(dir, 0o700);
+    writeFileAtomic(configPath, stringifyYaml(merged), 0o600);
+  }
+
+  if (jsonMode) {
+    writeOut(`${JSON.stringify(result, null, 2)}\n`);
+  } else {
+    const lines = [
+      `[personal-pin] sync-ai-harness: ${result.action === "dry-run" ? "dry-run (no files written)" : result.action === "write" ? `updated ${configPath}` : "already up to date"}`,
+      `  accounts root: ${accountsRoot}`,
+    ];
+    for (const harness of HARNESS_IDS) {
+      const names = discovered[harness];
+      lines.push(`  ${harness}: ${names.length > 0 ? names.join(", ") : "(none discovered)"}`);
+    }
+    lines.push("  secrets: never written to YAML (account folder references only)");
+    writeOut(`${lines.join("\n")}\n`);
+  }
+  return result;
 }
 
 async function applyModeChoice(mode, cfg, configFile = CONFIG_FILE, tokenFile = TOKEN_FILE) {
@@ -8182,6 +9799,14 @@ if (isMainEntry()) {
   } else if (cfg.cmd === "models") {
     try {
       await runModelsCommand(cfg);
+    } catch (err) {
+      process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
+      process.exit(1);
+    }
+  } else if (cfg.cmd === "sync-ai-harness") {
+    try {
+      const result = await runSyncAiHarness(cfg);
+      if (!result.ok) process.exit(1);
     } catch (err) {
       process.stderr.write(`[personal-pin] ${sanitizeText(err?.message || err, 300)}\n`);
       process.exit(1);

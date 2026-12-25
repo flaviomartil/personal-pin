@@ -20,18 +20,20 @@ import http from "node:http";
 import https from "node:https";
 import net from "node:net";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, join, relative, resolve } from "node:path";
 import tls from "node:tls";
 import { fileURLToPath } from "node:url";
 import {
   appendLog,
   ARTIFACT_MODES,
   buildCustomInferenceHeaders,
+  buildUnifiedModelCatalog,
   canonicalizeRequestPath,
   classifyRoute,
   claudeJsonPathForAccount,
   clearModelsFromSettings,
   createAuthStore,
+  createOpenAiToAnthropicSseTransform,
   createPinServer,
   credsPathForAccount,
   DEFAULT_QUOTA_FAILOVER_COOLDOWN_MS,
@@ -48,6 +50,7 @@ import {
   formatSetupPrintOutput,
   formatStatus,
   HARNESS_IDS,
+  harnessCredentialPath,
   isAllowedInReadOnlyArtifactRpcBody,
   isArtifactsMcpRpcPath,
   isBlockedConnectTarget,
@@ -60,24 +63,32 @@ import {
   joinInferenceTargetPath,
   loadInferenceApiKey,
   loadPersistedConfig,
+  loadServerLocalConfig,
+  mapOpenAiErrorType,
   mergeCallerCaTrust,
   normalizeArtifactMode,
   normalizeHarnessId,
+  normalizeLocalConfig,
   parseArgs,
   parseHarnessConnections,
   parseHarnessConnectionSpec,
+  parseHarnessModelRef,
   parseHostPort,
   parseInferenceEndpoint,
   parseModelsListResponse,
   parseRetryAfterMs,
+  parseYaml,
   postConfigUpdate,
   probeDaemonHealth,
   queryAccountsSnapshot,
+  readHarnessAccessToken,
   readHarnessQuotaUsage,
+  readLocalConfigFile,
   readMacOsKeychainCreds,
   resolveAccountsRoot,
   resolveEffectiveArtifactMode,
   resolveInferenceModel,
+  resolveLocalConfigPath,
   resolveSafeSettingsPath,
   resolveSetupCliCommand,
   resolveShellRcPath,
@@ -85,11 +96,16 @@ import {
   rewritePinnedHeaders,
   runModelsCommand,
   runSetup,
+  runSyncAiHarness,
   sanitizeText,
   savePersistedConfig,
+  serializeAnthropicSseEvent,
   shellQuote,
+  stringifyYaml,
   stripOauthBetaHeader,
   syncModelsToSettings,
+  translateAnthropicMessagesToOpenAi,
+  translateOpenAiChatCompletionToAnthropic,
   updateShellRcFile,
   writeMacOsKeychainCreds,
 } from "../bin/pin-daemon.mjs";
@@ -7374,4 +7390,1194 @@ test("hooks/register.ts quota failover: userConfig flag, lifecycle args, badge, 
     quotaFailover: { enabled: false },
   });
   assert.doesNotMatch(disabledBadge, /fo:on/);
+});
+
+
+test("local YAML config: parseYaml/stringifyYaml round-trip, malformed input rejection, normalizeLocalConfig validation", () => {
+  const sample = `account: account-a
+email: user@example.com
+quotaFailover: true
+quotaFailoverCooldownMs: 300000
+accountsRoot: ~/.local/share/ai-harness/accounts
+customKey: keep-me
+harnesses:
+  claude:
+    accounts: [account-a, account-b]
+  codex:
+    endpoint: https://api.openai.com/v1
+    protocol: openai
+    models:
+      - id: gpt-5-codex
+        alias: codex
+      - gpt-5
+  kimi:
+    endpoint: https://api.kimi.com/coding
+    protocol: anthropic
+    accounts:
+      - account-b
+    models:
+      - kimi-k2-thinking
+`;
+  const parsed = parseYaml(sample);
+  assert.equal(parsed.account, "account-a");
+  assert.equal(parsed.email, "user@example.com");
+  assert.equal(parsed.quotaFailover, true);
+  assert.equal(parsed.quotaFailoverCooldownMs, 300000);
+  assert.equal(parsed.customKey, "keep-me");
+  assert.deepEqual(parsed.harnesses.claude.accounts, ["account-a", "account-b"]);
+  assert.deepEqual(parsed.harnesses.codex.models[0], { id: "gpt-5-codex", alias: "codex" });
+  assert.equal(parsed.harnesses.codex.models[1], "gpt-5");
+  assert.deepEqual(parsed.harnesses.kimi.accounts, ["account-b"]);
+
+  // Round-trip: serialize then re-parse produces identical data.
+  const serialized = stringifyYaml(parsed);
+  assert.deepEqual(parseYaml(serialized), parsed);
+  assert.match(serialized, /customKey: keep-me/);
+
+  const norm = normalizeLocalConfig(parsed);
+  assert.equal(norm.account, "account-a");
+  assert.equal(norm.harnesses.codex.protocol, "openai");
+  assert.deepEqual(norm.harnesses.codex.models, [
+    { id: "gpt-5-codex", alias: "codex" },
+    { id: "gpt-5" },
+  ]);
+  assert.deepEqual(norm.harnesses.kimi.accounts, ["account-b"]);
+  assert.equal(norm.harnesses.claude.endpoint, undefined);
+  // Normalization is idempotent and drops invalid entries.
+  assert.deepEqual(normalizeLocalConfig(normalizeLocalConfig({ ...parsed, quotaFailoverCooldownMs: 10 })).quotaFailoverCooldownMs, undefined);
+  assert.deepEqual(
+    normalizeLocalConfig({ harnesses: { codex: { accounts: ["ok", "../evil", "bad name", 42, "ok"] } } }).harnesses.codex.accounts,
+    ["ok"],
+  );
+  assert.equal(normalizeLocalConfig({ harnesses: { agy: { protocol: "bogus", authHeader: "weird" } } }).harnesses.agy, undefined);
+
+  // resolveLocalConfigPath precedence.
+  assert.equal(
+    resolveLocalConfigPath({ HOME: "/tmp/fake-home" }),
+    join("/tmp/fake-home", ".config", "personal-pin", "config.yaml"),
+  );
+  assert.equal(
+    resolveLocalConfigPath({ HOME: "/tmp/fake-home", XDG_CONFIG_HOME: "/tmp/xdg" }),
+    join("/tmp/xdg", "personal-pin", "config.yaml"),
+  );
+  assert.equal(
+    resolveLocalConfigPath({ HOME: "/tmp/fake-home", PERSONAL_PIN_CONFIG: "/tmp/custom/my.yaml" }),
+    "/tmp/custom/my.yaml",
+  );
+  assert.equal(resolveLocalConfigPath({ HOME: "/tmp/fake-home", PERSONAL_PIN_CONFIG: "/tmp/env.yaml" }, "/tmp/explicit.yaml"), "/tmp/explicit.yaml");
+  assert.throws(() => resolveLocalConfigPath({ HOME: "/tmp/h", PERSONAL_PIN_CONFIG: "bad\npath" }), /control characters/);
+
+  // Malformed YAML must throw/reject cleanly.
+  assert.throws(() => parseYaml("a:\n\t- x"), /tabs/);
+  assert.throws(() => parseYaml("a: {x: 1}"), /Flow mappings/);
+  assert.throws(() => parseYaml("a:\n  b: 1\n c: 2"), /parse error/);
+  assert.throws(() => parseYaml("- just\na-seq: 1"), /parse error/);
+  assert.deepEqual(parseYaml(""), {});
+  assert.deepEqual(parseYaml("# only a comment\n"), {});
+
+  // readLocalConfigFile / loadServerLocalConfig behavior on missing and malformed files.
+  const missing = readLocalConfigFile("/tmp/definitely-not-present-personal-pin.yaml");
+  assert.equal(missing.exists, false);
+  assert.equal(missing.error, null);
+});
+
+test("harness routing helpers: parseHarnessModelRef, buildUnifiedModelCatalog, readHarnessAccessToken, harnessCredentialPath", (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-harness-helpers-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const configs = normalizeLocalConfig({
+    harnesses: {
+      claude: { accounts: ["account-a"] },
+      codex: { protocol: "openai", models: [{ id: "gpt-5-codex", alias: "codex" }] },
+      kimi: { models: [{ id: "kimi-k2-thinking" }] },
+      agy: { models: [{ id: "gemini-3-pro", alias: "agy-pro" }] },
+    },
+  }).harnesses;
+
+  // Prefix routing (claude works without a claude harness config entry).
+  assert.deepEqual(parseHarnessModelRef("kimi/kimi-k2-thinking", configs), { harness: "kimi", model: "kimi-k2-thinking", via: "prefix" });
+  assert.deepEqual(parseHarnessModelRef("antigravity/gemini-3-pro", configs), { harness: "agy", model: "gemini-3-pro", via: "prefix" });
+  assert.deepEqual(parseHarnessModelRef("agy/openai/gpt-5", configs), { harness: "agy", model: "openai/gpt-5", via: "prefix" });
+  assert.deepEqual(parseHarnessModelRef("claude/claude-sonnet-4-6", configs), { harness: "claude", model: "claude-sonnet-4-6", via: "prefix" });
+  // Alias routing.
+  assert.deepEqual(parseHarnessModelRef("codex", configs), { harness: "codex", model: "gpt-5-codex", via: "alias" });
+  assert.deepEqual(parseHarnessModelRef("agy-pro", configs), { harness: "agy", model: "gemini-3-pro", via: "alias" });
+  // No route for plain models, unknown prefixes, or garbage.
+  assert.equal(parseHarnessModelRef("claude-sonnet-4-6", configs), null);
+  assert.equal(parseHarnessModelRef("openai/gpt-5", configs), null);
+  assert.equal(parseHarnessModelRef("", configs), null);
+  assert.equal(parseHarnessModelRef("kimi/", configs), null);
+  assert.equal(parseHarnessModelRef(42, configs), null);
+
+  const catalog = buildUnifiedModelCatalog(configs);
+  assert.deepEqual(
+    catalog.map((m) => m.id),
+    ["codex/gpt-5-codex", "kimi/kimi-k2-thinking", "agy/gemini-3-pro"],
+  );
+  assert.equal(catalog[0].harness, "codex");
+  assert.equal(catalog[1].alias, null);
+
+  // Token extraction per harness credential layout (best effort, never throws).
+  const codexCreds = join(tmpDir, "auth.json");
+  writeFileSync(codexCreds, JSON.stringify({ tokens: { access_token: "codex-tok-1" }, OPENAI_API_KEY: "codex-key-1" }), { mode: 0o600 });
+  assert.equal(readHarnessAccessToken("codex", codexCreds), "codex-tok-1");
+  const kimiCreds = join(tmpDir, "kimi-code.json");
+  writeFileSync(kimiCreds, JSON.stringify({ api_key: "kimi-key-1" }), { mode: 0o600 });
+  assert.equal(readHarnessAccessToken("kimi", kimiCreds), "kimi-key-1");
+  const agyCreds = join(tmpDir, "antigravity-oauth-token");
+  writeFileSync(agyCreds, JSON.stringify({ accessToken: "agy-tok-1" }), { mode: 0o600 });
+  assert.equal(readHarnessAccessToken("agy", agyCreds), "agy-tok-1");
+  assert.equal(readHarnessAccessToken("claude", agyCreds), null);
+  assert.equal(readHarnessAccessToken("kimi", join(tmpDir, "missing.json")), null);
+  const emptyCreds = join(tmpDir, "empty.json");
+  writeFileSync(emptyCreds, "{}", { mode: 0o600 });
+  assert.equal(readHarnessAccessToken("kimi", emptyCreds), null);
+  const weirdCreds = join(tmpDir, "weird.json");
+  writeFileSync(weirdCreds, JSON.stringify({ token: "bad\ncontrol" }), { mode: 0o600 });
+  assert.equal(readHarnessAccessToken("agy", weirdCreds), null);
+  const symlinkTarget = join(tmpDir, "real.json");
+  writeFileSync(symlinkTarget, JSON.stringify({ token: "symlink-tok" }), { mode: 0o600 });
+  const symlinkCreds = join(tmpDir, "linked.json");
+  symlinkSync(symlinkTarget, symlinkCreds);
+  assert.equal(readHarnessAccessToken("kimi", symlinkCreds), null);
+
+  // harnessCredentialPath resolves the first credential marker that exists on disk.
+  const root = join(tmpDir, "accounts-root");
+  mkdirSync(join(root, "kimi", "dev", "credentials"), { recursive: true });
+  writeFileSync(join(root, "kimi", "dev", "credentials", "kimi-code.json"), "{}", { mode: 0o600 });
+  assert.equal(harnessCredentialPath("kimi", "dev", root), join(root, "kimi", "dev", "credentials", "kimi-code.json"));
+  assert.equal(harnessCredentialPath("kimi", "ghost", root), join(root, "kimi", "ghost", "credentials", "kimi-code.json"));
+  assert.equal(harnessCredentialPath("kimi", "../evil", root), null);
+});
+
+test("protocol translators: Anthropic->OpenAI request, OpenAI JSON->Anthropic, SSE stream->Anthropic events, error mapping", async () => {
+  // 1. Anthropic -> OpenAI request translation (system/user/assistant/tools/tool_result/tool_choice).
+  const translated = translateAnthropicMessagesToOpenAi({
+    model: "gemini-3-pro",
+    max_tokens: 64,
+    temperature: 0.2,
+    system: [{ type: "text", text: "Be helpful." }],
+    messages: [
+      { role: "user", content: "weather?" },
+      {
+        role: "assistant",
+        content: [
+          { type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Lisbon" } },
+          { type: "text", text: "Checking." },
+        ],
+      },
+      {
+        role: "user",
+        content: [
+          { type: "tool_result", tool_use_id: "call_1", content: "sunny 22C" },
+          { type: "text", text: "and tomorrow?" },
+        ],
+      },
+    ],
+    tools: [{ name: "get_weather", description: "Get weather", input_schema: { type: "object", properties: { city: { type: "string" } } } }],
+    tool_choice: { type: "auto" },
+    stream: true,
+  });
+  assert.equal(translated.ok, true);
+  assert.equal(translated.value.model, "gemini-3-pro");
+  assert.equal(translated.value.max_tokens, 64);
+  assert.equal(translated.value.temperature, 0.2);
+  assert.equal(translated.value.stream, true);
+  assert.deepEqual(translated.value.messages[0], { role: "system", content: "Be helpful." });
+  assert.deepEqual(translated.value.messages[1], { role: "user", content: "weather?" });
+  assert.equal(translated.value.messages[2].role, "assistant");
+  assert.equal(translated.value.messages[2].content, "Checking.");
+  assert.deepEqual(translated.value.messages[2].tool_calls, [
+    { id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Lisbon"}' } },
+  ]);
+  assert.deepEqual(translated.value.messages[3], { role: "tool", tool_call_id: "call_1", content: "sunny 22C" });
+  assert.deepEqual(translated.value.messages[4], { role: "user", content: "and tomorrow?" });
+  assert.deepEqual(translated.value.tools, [
+    { type: "function", function: { name: "get_weather", description: "Get weather", parameters: { type: "object", properties: { city: { type: "string" } } } } },
+  ]);
+  assert.equal(translated.value.tool_choice, "auto");
+  // tool_choice variants + stop sequences.
+  const tcAny = translateAnthropicMessagesToOpenAi({ model: "m", messages: [], tool_choice: { type: "any" } });
+  assert.equal(tcAny.value.tool_choice, "required");
+  const tcTool = translateAnthropicMessagesToOpenAi({ model: "m", messages: [], tool_choice: { type: "tool", name: "get_weather" } });
+  assert.deepEqual(tcTool.value.tool_choice, { type: "function", function: { name: "get_weather" } });
+  const withStop = translateAnthropicMessagesToOpenAi({ model: "m", messages: [], stop_sequences: ["END", 42, "STOP"] });
+  assert.deepEqual(withStop.value.stop, ["END", "STOP"]);
+  assert.equal(translateAnthropicMessagesToOpenAi(null).ok, false);
+  assert.equal(translateAnthropicMessagesToOpenAi([1]).ok, false);
+
+  // 2. OpenAI JSON response -> Anthropic message.
+  const anthropicMsg = translateOpenAiChatCompletionToAnthropic(
+    {
+      id: "chatcmpl-123",
+      model: "gemini-3-pro",
+      choices: [
+        {
+          index: 0,
+          message: {
+            role: "assistant",
+            content: "",
+            tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Porto"}' } }],
+          },
+          finish_reason: "tool_calls",
+        },
+      ],
+      usage: { prompt_tokens: 12, completion_tokens: 7, total_tokens: 19 },
+    },
+    "gemini-3-pro",
+  );
+  assert.equal(anthropicMsg.type, "message");
+  assert.equal(anthropicMsg.role, "assistant");
+  assert.equal(anthropicMsg.id, "chatcmpl-123");
+  assert.equal(anthropicMsg.stop_reason, "tool_use");
+  assert.deepEqual(anthropicMsg.usage, { input_tokens: 12, output_tokens: 7 });
+  assert.deepEqual(anthropicMsg.content, [{ type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Porto" } }]);
+
+  const textMsg = translateOpenAiChatCompletionToAnthropic(
+    { choices: [{ message: { role: "assistant", content: "Hi there" }, finish_reason: "stop" }], usage: { prompt_tokens: 1, completion_tokens: 2 } },
+    "fallback-model",
+  );
+  assert.deepEqual(textMsg.content, [{ type: "text", text: "Hi there" }]);
+  assert.equal(textMsg.stop_reason, "end_turn");
+  assert.equal(textMsg.model, "fallback-model");
+  assert.equal(textMsg.type, "message");
+
+  // 3. OpenAI SSE -> Anthropic SSE event stream (text + tool calls + usage).
+  const sseTransform = createOpenAiToAnthropicSseTransform({ model: "gemini-3-pro", messageId: "msg_test" });
+  const sseChunks = [];
+  sseTransform.on("data", (c) => sseChunks.push(c.toString()));
+  const sseDone = new Promise((resolve) => sseTransform.on("end", resolve));
+  sseTransform.write(
+    'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"Hel"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"lo"},"finish_reason":null}]}\n\n' +
+      'data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2}}\n\n' +
+      "data: [DONE]\n\n",
+  );
+  sseTransform.end();
+  await sseDone;
+  const sseOut = sseChunks.join("");
+  assert.match(sseOut, /event: message_start\ndata: \{"type":"message_start","message":\{"id":"msg_test"/);
+  assert.match(sseOut, /event: content_block_start\ndata: \{"type":"content_block_start","index":0,"content_block":\{"type":"text","text":""\}\}/);
+  assert.match(sseOut, /event: content_block_delta\ndata: \{"type":"content_block_delta","index":0,"delta":\{"type":"text_delta","text":"Hel"\}\}/);
+  assert.match(sseOut, /event: content_block_delta\ndata: \{"type":"content_block_delta","index":0,"delta":\{"type":"text_delta","text":"lo"\}\}/);
+  assert.match(sseOut, /event: content_block_stop\ndata: \{"type":"content_block_stop","index":0\}/);
+  assert.match(sseOut, /event: message_delta\ndata: \{"type":"message_delta","delta":\{"stop_reason":"end_turn","stop_sequence":null\},"usage":\{"output_tokens":2\}\}/);
+  assert.match(sseOut, /event: message_stop\ndata: \{"type":"message_stop"\}/);
+
+  // Tool-call streaming + malformed chunk safety (no crash, clean termination).
+  const toolTransform = createOpenAiToAnthropicSseTransform({ model: "m" });
+  const toolChunks = [];
+  toolTransform.on("data", (c) => toolChunks.push(c.toString()));
+  const toolDone = new Promise((resolve) => toolTransform.on("end", resolve));
+  toolTransform.write(
+    'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_9","function":{"name":"get_weather","arguments":"{\\"city\\":"}}]},"finish_reason":null}]}\n\n' +
+      "data: {broken-json\n\n" +
+      'data: {"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\\"Lisbon\\"}"}}]},"finish_reason":null}]}\n\n' +
+      'data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}\n\n',
+  );
+  toolTransform.end();
+  await toolDone;
+  const toolOut = toolChunks.join("");
+  assert.match(toolOut, /"type":"tool_use","id":"call_9","name":"get_weather"/);
+  assert.match(toolOut, /"type":"input_json_delta","partial_json":"\{\\"city\\":"\}/);
+  assert.match(toolOut, /"stop_reason":"tool_use"/);
+  assert.match(toolOut, /event: message_stop/);
+
+  // Stream terminated mid-way without [DONE] still closes cleanly.
+  const abortTransform = createOpenAiToAnthropicSseTransform({ model: "m" });
+  const abortChunks = [];
+  abortTransform.on("data", (c) => abortChunks.push(c.toString()));
+  const abortDone = new Promise((resolve) => abortTransform.on("end", resolve));
+  abortTransform.write('data: {"choices":[{"index":0,"delta":{"content":"partial"},"finish_reason":null}]}\n\n');
+  abortTransform.end();
+  await abortDone;
+  assert.match(abortChunks.join(""), /event: message_stop/);
+
+  // 4. Error mapping + SSE serializer.
+  assert.equal(mapOpenAiErrorType("insufficient_quota"), "quota_exceeded");
+  assert.equal(mapOpenAiErrorType("rate_limit_exceeded"), "rate_limit");
+  assert.equal(mapOpenAiErrorType("invalid_request_error"), "invalid_request_error");
+  assert.equal(mapOpenAiErrorType("authentication_error"), "authentication_error");
+  assert.equal(mapOpenAiErrorType("whatever"), "api_error");
+  assert.equal(serializeAnthropicSseEvent("ping", { type: "ping" }), 'event: ping\ndata: {"type":"ping"}\n\n');
+});
+
+
+test("sync-ai-harness: discovers /tmp fixtures, preserves manual YAML customizations, writes 0600 with zero tokens, dry-run and CLI", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-sync-harness-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  const mkAccount = (dir, credRel, payload) => {
+    const acctDir = join(accountsRoot, dir);
+    mkdirSync(join(acctDir, ...credRel.split("/").slice(0, -1).filter(Boolean)), { recursive: true });
+    writeFileSync(join(acctDir, credRel), JSON.stringify(payload), { mode: 0o600 });
+    return acctDir;
+  };
+  mkAccount("claude/account-a", ".credentials.json", { claudeAiOauth: { accessToken: "claude-tok-a", expiresAt: Date.now() + 3600_000 } });
+  mkAccount("claude/account-b", ".credentials.json", { claudeAiOauth: { accessToken: "claude-tok-b", expiresAt: Date.now() + 3600_000 } });
+  mkAccount("codex/account-a", "auth.json", { tokens: { access_token: "codex-s3cr3t-token-1" } });
+  mkAccount("kimi/account-b", "credentials/kimi-code.json", { api_key: "kimi-s3cr3t-token-1" });
+  mkAccount("antigravity/account-a", ".gemini/antigravity-oauth-token", { access_token: "agy-s3cr3t-token-1" });
+  // Symlinked and invalid accounts must be skipped by discovery (and therefore absent from YAML).
+  const symlinkTarget = mkAccount("claude/real", ".credentials.json", { claudeAiOauth: { accessToken: "claude-tok-real" } });
+  symlinkSync(symlinkTarget, join(accountsRoot, "claude", "linked"));
+  mkdirSync(join(accountsRoot, "claude", "bad..name"), { recursive: true });
+
+  const configPath = join(tmpDir, "config", "config.yaml");
+  mkdirSync(dirname(configPath), { recursive: true });
+  writeFileSync(
+    configPath,
+    [
+      "# manual header comment",
+      "account: account-a",
+      "quotaFailover: false",
+      "harnesses:",
+      "  codex:",
+      "    endpoint: https://api.openai.com/v1",
+      "    protocol: openai",
+      "    models:",
+      "      - id: gpt-5-codex",
+      "        alias: codex",
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+
+  const env = { ...process.env, HOME: tmpDir };
+  delete env.PERSONAL_PIN_ACCOUNTS_ROOT;
+  delete env.PERSONAL_PIN_CONFIG;
+
+  // 1. Dry run must not write.
+  const dryOut = [];
+  const dryRes = await runSyncAiHarness(
+    { configPath, syncAccountsRoot: accountsRoot, syncDryRun: true, json: true },
+    { env, writeOut: (s) => dryOut.push(s) },
+  );
+  assert.equal(dryRes.ok, true);
+  assert.equal(dryRes.action, "dry-run");
+  assert.equal(dryRes.changed, true);
+  assert.equal(dryRes.dryRun, true);
+  assert.equal(existsSync(configPath), true);
+  const beforeDry = readFileSync(configPath, "utf8");
+  assert.equal(beforeDry.includes("codex-s3cr3t-token-1"), false);
+  assert.equal(JSON.parse(dryOut.join("")).discovered.codex.join(","), "account-a");
+
+  // 2. Real sync updates account lists while preserving manual customizations.
+  const syncRes = await runSyncAiHarness(
+    { configPath, syncAccountsRoot: accountsRoot, json: true },
+    { env, writeOut: () => {} },
+  );
+  assert.equal(syncRes.ok, true);
+  assert.equal(syncRes.action, "write");
+  assert.equal(syncRes.changed, true);
+  assert.equal(statSync(configPath).mode & 0o777, 0o600);
+  assert.equal(statSync(dirname(configPath)).mode & 0o777, 0o700);
+  const syncedText = readFileSync(configPath, "utf8");
+  assert.match(syncedText, /quotaFailover: false/);
+  assert.match(syncedText, /endpoint: "https:\/\/api\.openai\.com\/v1"/);
+  assert.match(syncedText, /alias: codex/);
+  const syncedParsed = parseYaml(syncedText);
+  assert.deepEqual(syncedParsed.harnesses.claude.accounts.sort(), ["account-a", "account-b", "real"]);
+  assert.deepEqual(syncedParsed.harnesses.codex.accounts, ["account-a"]);
+  assert.deepEqual(syncedParsed.harnesses.kimi.accounts, ["account-b"]);
+  assert.deepEqual(syncedParsed.harnesses.agy.accounts, ["account-a"]);
+  // Zero secrets in YAML.
+  for (const secret of ["codex-s3cr3t-token-1", "kimi-s3cr3t-token-1", "agy-s3cr3t-token-1", "claude-tok-a"]) {
+    assert.equal(syncedText.includes(secret), false, `secret leaked into YAML: ${secret}`);
+  }
+
+  // 3. Re-run is idempotent (unchanged), including after adding a new discovered account then removing it.
+  const secondRes = await runSyncAiHarness({ configPath, syncAccountsRoot: accountsRoot }, { env, writeOut: () => {} });
+  assert.equal(secondRes.action, "unchanged");
+  assert.equal(secondRes.changed, false);
+
+  mkAccount("kimi/account-c", "credentials/kimi-code.json", { api_key: "kimi-s3cr3t-token-2" });
+  const thirdRes = await runSyncAiHarness({ configPath, syncAccountsRoot: accountsRoot, json: true }, { env, writeOut: () => {} });
+  assert.equal(thirdRes.action, "write");
+  assert.equal(thirdRes.accountsUpdated >= 1, true);
+  assert.deepEqual(parseYaml(readFileSync(configPath, "utf8")).harnesses.kimi.accounts, ["account-b", "account-c"]);
+
+  // 4. CLI end-to-end via spawned process with --accounts-root/--config/--json.
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const cliRes = spawnSync(
+    process.execPath,
+    [daemonScript, "sync-ai-harness", "--accounts-root", accountsRoot, "--config", join(tmpDir, "cli-config.yaml"), "--json"],
+    { encoding: "utf8", env },
+  );
+  assert.equal(cliRes.status, 0, cliRes.stderr);
+  const cliJson = JSON.parse(cliRes.stdout);
+  assert.equal(cliJson.ok, true);
+  assert.equal(cliJson.changed, true);
+  assert.equal(statSync(join(tmpDir, "cli-config.yaml")).mode & 0o777, 0o600);
+
+  // 5. Flags are rejected outside sync-ai-harness.
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "status", "--accounts-root", "/tmp/x"], {}),
+    /only valid with "sync-ai-harness"/,
+  );
+  assert.throws(
+    () => parseArgs(["node", "pin-daemon.mjs", "status", "--dry-run"], {}),
+    /only valid with "sync-ai-harness"/,
+  );
+  assert.equal(parseArgs(["node", "pin-daemon.mjs", "sync-ai-harness", "--dry-run"], {}).syncDryRun, true);
+  assert.equal(parseArgs(["node", "pin-daemon.mjs", "sync-ai-harness", "--accounts-root", "/tmp/root"], {}).syncAccountsRoot, "/tmp/root");
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "sync-ai-harness", "--config"], {}), /Missing value for --config/);
+  assert.throws(() => parseArgs(["node", "pin-daemon.mjs", "sync-ai-harness", "--config", "--dry-run"], {}), /Invalid --config path/);
+
+  // 6. Unified model listing + --sync from the local config (catalog ids are harness-prefixed).
+  const listOut = [];
+  const listRes = await runModelsCommand(
+    { cmd: "models", configPath, json: true },
+    { env, configFile: null, writeOut: (s) => listOut.push(s) },
+  );
+  assert.equal(listRes.source, "local-config");
+  assert.deepEqual(
+    listRes.models.map((m) => m.id),
+    ["codex/gpt-5-codex"],
+  );
+  const settingsPath = join(tmpDir, "settings.json");
+  const syncModelsRes = await runModelsCommand(
+    { cmd: "models", configPath, modelsSync: true, modelsSettingsPath: settingsPath, modelsBehavesAs: "claude-sonnet-4-6" },
+    { env, configFile: null, writeOut: () => {} },
+  );
+  assert.equal(syncModelsRes.syncedCount, 1);
+  const syncedSettings = JSON.parse(readFileSync(settingsPath, "utf8"));
+  assert.equal(syncedSettings.modelPicker.options[0].model, "codex/gpt-5-codex");
+});
+
+test("daemon loads local YAML config via PERSONAL_PIN_CONFIG and --config (pinned account, failover knobs, harness routing)", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-local-cfg-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pki = createTestPki(tmpDir);
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  mkdirSync(join(accountsRoot, "claude", "account-a"), { recursive: true });
+  writeCredsAtomic(join(accountsRoot, "claude", "account-a", ".credentials.json"), {
+    accessToken: "yaml-claude-tok",
+    expiresAt: Date.now() + 8 * 3600_000,
+    organizationUuid: "org-yaml",
+  });
+  const emptyLegacy = join(tmpDir, "legacy");
+  mkdirSync(emptyLegacy, { recursive: true });
+
+  const configPath = join(tmpDir, "config.yaml");
+  writeFileSync(
+    configPath,
+    [
+      "account: account-a",
+      "email: user@example.com",
+      "quotaFailover: true",
+      "quotaFailoverCooldownMs: 45000",
+      `accountsRoot: ${accountsRoot}`,
+      "harnesses:",
+      "  kimi:",
+      "    endpoint: https://kimi.harness.test/coding",
+      "    protocol: anthropic",
+      "    accounts: [account-b]",
+      "    models:",
+      "      - id: kimi-k2-thinking",
+      "",
+    ].join("\n"),
+    { mode: 0o600 },
+  );
+
+  const upstreamServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ ok: true, authSeen: req.headers.authorization }));
+  });
+  await new Promise((resolve) => upstreamServer.listen(0, "127.0.0.1", resolve));
+  const upstreamPort = upstreamServer.address().port;
+  t.after(() => {
+    upstreamServer.closeAllConnections?.();
+    return new Promise((resolve) => upstreamServer.close(resolve));
+  });
+
+  // 1. In-process server with explicit --config style path (deps.configPath).
+  const server = await createPinServer(
+    { account: "default", email: "", port: 0, pinArtifacts: true, pinRc: true, upstreamDirect: true },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      configPath,
+      accountsBaseDir: emptyLegacy,
+      defaultCredsPath: join(tmpDir, "missing-default.json"),
+      credsPath: (acct) => join(accountsRoot, "claude", acct, ".credentials.json"),
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: upstreamPort, servername: "mcp-proxy.anthropic.com" },
+      },
+    },
+  );
+  t.after(() => server.close());
+  const snap = server.healthSnapshot();
+  assert.equal(snap.account, "account-a", "YAML account overrides the 'default' fallback");
+  assert.equal(snap.email, "user@example.com");
+  assert.equal(snap.quotaFailover.enabled, true);
+  assert.equal(snap.quotaFailover.cooldownMs, 45000);
+  assert.deepEqual(snap.multiHarness.configuredHarnesses, ["kimi"]);
+  assert.equal(snap.multiHarness.catalogSize, 1);
+
+  // RC stays pinned to the YAML Claude account.
+  const rcResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/environments/bridge",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(rcResp.statusCode, 200);
+  assert.equal(JSON.parse(rcResp.body).authSeen, "Bearer yaml-claude-tok");
+
+  // 2. Full daemon lifecycle via PERSONAL_PIN_CONFIG env.
+  const stateDir = join(tmpDir, "state");
+  const cliPort = await getFreePort();
+  const daemonScript = join(dirname(fileURLToPath(import.meta.url)), "..", "bin", "pin-daemon.mjs");
+  const cliEnv = { ...process.env, PERSONAL_PIN_STATE_DIR: stateDir, PERSONAL_PIN_CONFIG: configPath, PERSONAL_PIN_ACCOUNTS_DIR: emptyLegacy };
+  delete cliEnv.XDG_STATE_HOME;
+  delete cliEnv.PERSONAL_PIN_ACCOUNTS_ROOT;
+  let cliPid = null;
+  t.after(async () => {
+    if (cliPid) {
+      try {
+        process.kill(cliPid, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const probe = await probeDaemonHealth(cliPort, "", 150);
+        if (probe.status === "offline") break;
+      }
+    }
+  });
+  const ensureRes = spawnSync(process.execPath, [daemonScript, "ensure", "--json", "--port", String(cliPort)], {
+    encoding: "utf8",
+    env: cliEnv,
+  });
+  assert.equal(ensureRes.status, 0, ensureRes.stderr);
+  const ensureHealth = JSON.parse(ensureRes.stdout);
+  cliPid = ensureHealth.pid;
+  assert.equal(ensureHealth.ok, true);
+  assert.equal(ensureHealth.account, "account-a");
+  assert.equal(ensureHealth.quotaFailover.enabled, true);
+  assert.equal(ensureHealth.multiHarness.configuredHarnesses[0], "kimi");
+  assert.equal(ensureHealth.quotaFailover.harnesses.kimi.accounts[0].account, "account-b");
+  assert.equal(ensureHealth.quotaFailover.harnesses.kimi.accounts[0].source, "config");
+
+  // 3. --config flag works the same on a second daemon.
+  const stateDir2 = join(tmpDir, "state2");
+  const cliPort2 = await getFreePort();
+  const cliEnv2 = { ...process.env, PERSONAL_PIN_STATE_DIR: stateDir2, PERSONAL_PIN_ACCOUNTS_DIR: emptyLegacy };
+  delete cliEnv2.PERSONAL_PIN_CONFIG;
+  let cliPid2 = null;
+  t.after(async () => {
+    if (cliPid2) {
+      try {
+        process.kill(cliPid2, "SIGTERM");
+      } catch {}
+      for (let i = 0; i < 30; i += 1) {
+        await new Promise((r) => setTimeout(r, 100));
+        const probe = await probeDaemonHealth(cliPort2, "", 150);
+        if (probe.status === "offline") break;
+      }
+    }
+  });
+  const ensureRes2 = spawnSync(
+    process.execPath,
+    [daemonScript, "ensure", "--json", "--port", String(cliPort2), "--config", configPath],
+    { encoding: "utf8", env: cliEnv2 },
+  );
+  assert.equal(ensureRes2.status, 0, ensureRes2.stderr);
+  const ensureHealth2 = JSON.parse(ensureRes2.stdout);
+  cliPid2 = ensureHealth2.pid;
+  assert.equal(ensureHealth2.account, "account-a");
+  assert.equal(ensureHealth2.multiHarness.catalogSize, 1);
+});
+
+
+function createHarnessPki(dir, hosts) {
+  const caKey = join(dir, "ca.key");
+  const caCert = join(dir, "ca.pem");
+  runOpenssl([
+    "req", "-x509", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", caKey, "-out", caCert, "-days", "1", "-subj", "/CN=Harness-Test-CA",
+  ]);
+  const srvKey = join(dir, "srv.key");
+  const srvCsr = join(dir, "srv.csr");
+  const srvExt = join(dir, "srv.ext");
+  const srvCert = join(dir, "srv.pem");
+  writeFileSync(
+    srvExt,
+    [
+      "basicConstraints=CA:FALSE",
+      "keyUsage=digitalSignature,keyEncipherment",
+      "extendedKeyUsage=serverAuth",
+      `subjectAltName=${hosts.map((h) => `DNS:${h}`).join(",")}`,
+    ].join("\n") + "\n",
+  );
+  runOpenssl([
+    "req", "-new", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+    "-nodes", "-keyout", srvKey, "-out", srvCsr, "-subj", "/CN=harness.test",
+  ]);
+  runOpenssl([
+    "x509", "-req", "-in", srvCsr, "-CA", caCert, "-CAkey", caKey, "-CAcreateserial",
+    "-out", srvCert, "-days", "1", "-sha256", "-extfile", srvExt,
+  ]);
+  return {
+    caCertPath: caCert,
+    caKeyPath: caKey,
+    caPem: readFileSync(caCert, "utf8"),
+    serverKey: readFileSync(srvKey),
+    serverCert: readFileSync(srvCert),
+  };
+}
+
+test("multi-harness inference routing e2e: anthropic+openai protocols, JSON+SSE+tools, harness failover, strict RC/Artifacts pinning, /v1/models catalog", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-mh-routing-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pkiDir = join(tmpDir, "pki");
+  mkdirSync(pkiDir, { recursive: true });
+  const pki = createHarnessPki(pkiDir, ["api.anthropic.com", "mcp-proxy.anthropic.com", "kimi.harness.test", "agy.harness.test"]);
+
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  const emptyLegacy = join(tmpDir, "legacy");
+  mkdirSync(emptyLegacy, { recursive: true });
+  mkdirSync(join(accountsRoot, "claude", "personal"), { recursive: true });
+  writeCredsAtomic(join(accountsRoot, "claude", "personal", ".credentials.json"), {
+    accessToken: "claude-pin-token",
+    expiresAt: Date.now() + 8 * 3600_000,
+    organizationUuid: "org-pin",
+  });
+  mkdirSync(join(accountsRoot, "kimi", "dev", "credentials"), { recursive: true });
+  writeFileSync(join(accountsRoot, "kimi", "dev", "credentials", "kimi-code.json"), JSON.stringify({ access_token: "kimi-dev-token" }), { mode: 0o600 });
+  mkdirSync(join(accountsRoot, "kimi", "prod", "credentials"), { recursive: true });
+  writeFileSync(join(accountsRoot, "kimi", "prod", "credentials", "kimi-code.json"), JSON.stringify({ access_token: "kimi-prod-token" }), { mode: 0o600 });
+  mkdirSync(join(accountsRoot, "antigravity", "main", ".gemini"), { recursive: true });
+  writeFileSync(join(accountsRoot, "antigravity", "main", ".gemini", "antigravity-oauth-token"), JSON.stringify({ access_token: "agy-main-token" }), { mode: 0o600 });
+
+  const localConfig = {
+    account: "personal",
+    quotaFailover: true,
+    harnesses: {
+      kimi: {
+        endpoint: "https://kimi.harness.test/coding",
+        protocol: "anthropic",
+        accounts: ["dev", "prod"],
+        models: [{ id: "kimi-k2-thinking" }],
+      },
+      agy: {
+        endpoint: "https://agy.harness.test/v1",
+        protocol: "openai",
+        accounts: ["main"],
+        models: [{ id: "gemini-3-pro", alias: "agy-pro" }],
+      },
+      codex: {
+        protocol: "openai",
+        accounts: ["account-a"],
+        models: [{ id: "gpt-5-codex" }],
+      },
+    },
+  };
+
+  const anthropicReqs = [];
+  const anthropicServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      anthropicReqs.push({ url: req.url, authorization: req.headers.authorization, body: Buffer.concat(chunks).toString("utf8") });
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ ok: true, authSeen: req.headers.authorization }));
+    });
+  });
+  await new Promise((resolve) => anthropicServer.listen(0, "127.0.0.1", resolve));
+  const anthropicPort = anthropicServer.address().port;
+
+  const kimiReqs = [];
+  let kimiMode = "dev_429_then_prod_ok";
+  const kimiServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      kimiReqs.push({ url: req.url, authorization: req.headers.authorization, body });
+      if (kimiMode === "all_429" || req.headers.authorization === "Bearer kimi-dev-token") {
+        res.writeHead(429, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: { type: "rate_limit", message: "kimi quota exhausted" } }));
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "msg_kimi_1",
+          type: "message",
+          role: "assistant",
+          model: "kimi-k2-thinking",
+          content: [{ type: "text", text: "kimi answer" }],
+          stop_reason: "end_turn",
+          usage: { input_tokens: 3, output_tokens: 4 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => kimiServer.listen(0, "127.0.0.1", resolve));
+  const kimiPort = kimiServer.address().port;
+
+  const agyReqs = [];
+  const agyServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = Buffer.concat(chunks).toString("utf8");
+      agyReqs.push({ url: req.url, authorization: req.headers.authorization, body });
+      let parsed = null;
+      try {
+        parsed = JSON.parse(body);
+      } catch {
+        parsed = null;
+      }
+      if (parsed?.stream === true) {
+        res.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
+        res.write('data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"role":"assistant"},"finish_reason":null}]}\n\n');
+        res.write('data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"streamed "},"finish_reason":null}]}\n\n');
+        res.write('data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"answer"},"finish_reason":null}]}\n\n');
+        res.write('data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":2,"completion_tokens":5}}\n\n');
+        res.end("data: [DONE]\n\n");
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: "chatcmpl-agy-1",
+          model: "gemini-3-pro",
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: "assistant",
+                content: "",
+                tool_calls: [{ id: "call_1", type: "function", function: { name: "get_weather", arguments: '{"city":"Porto"}' } }],
+              },
+              finish_reason: "tool_calls",
+            },
+          ],
+          usage: { prompt_tokens: 9, completion_tokens: 6, total_tokens: 15 },
+        }),
+      );
+    });
+  });
+  await new Promise((resolve) => agyServer.listen(0, "127.0.0.1", resolve));
+  const agyPort = agyServer.address().port;
+
+  t.after(() => {
+    anthropicServer.closeAllConnections?.();
+    kimiServer.closeAllConnections?.();
+    agyServer.closeAllConnections?.();
+    return Promise.all([
+      new Promise((resolve) => anthropicServer.close(resolve)),
+      new Promise((resolve) => kimiServer.close(resolve)),
+      new Promise((resolve) => agyServer.close(resolve)),
+    ]);
+  });
+
+  const server = await createPinServer(
+    {
+      account: "default",
+      email: "",
+      port: 0,
+      pinArtifacts: true,
+      pinRc: true,
+      upstreamDirect: true,
+    },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      localConfig,
+      accountsRoot,
+      accountsBaseDir: emptyLegacy,
+      defaultCredsPath: join(tmpDir, "missing-default.json"),
+      credsPath: (acct) => join(accountsRoot, "claude", acct, ".credentials.json"),
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "api.anthropic.com" },
+        "mcp-proxy.anthropic.com": { host: "127.0.0.1", port: anthropicPort, servername: "mcp-proxy.anthropic.com" },
+        "kimi.harness.test": { host: "127.0.0.1", port: kimiPort, servername: "kimi.harness.test" },
+        "agy.harness.test": { host: "127.0.0.1", port: agyPort, servername: "agy.harness.test" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  // 1. kimi prefix routing with in-harness quota failover: dev 429 -> prod 200, prefix stripped.
+  const beforeKimi = kimiReqs.length;
+  const kimiResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: {
+      Authorization: "Bearer session-tok",
+      "X-Organization-Uuid": "org-session",
+      Cookie: "session=secret",
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({ model: "kimi/kimi-k2-thinking", messages: [{ role: "user", content: "hello kimi" }] }),
+  });
+  assert.equal(kimiResp.statusCode, 200);
+  const kimiRouted = kimiReqs.slice(beforeKimi);
+  assert.equal(kimiRouted.length, 2, `expected dev+prod attempts, got ${JSON.stringify(kimiRouted)}`);
+  assert.equal(kimiRouted[0].authorization, "Bearer kimi-dev-token");
+  assert.equal(kimiRouted[1].authorization, "Bearer kimi-prod-token");
+  assert.equal(kimiRouted[0].url, "/coding/v1/messages");
+  assert.equal(JSON.parse(kimiRouted[1].body).model, "kimi-k2-thinking");
+  assert.equal(JSON.parse(kimiResp.body).content[0].text, "kimi answer");
+  const snap1 = server.healthSnapshot();
+  assert.equal(snap1.multiHarness.byHarness.kimi, 1);
+  assert.equal(snap1.multiHarness.byHarness.agy, 0);
+  assert.equal(snap1.quotaFailover.lastHarness, "kimi");
+  assert.equal(snap1.quotaFailover.lastTo, "prod");
+  assert.equal(snap1.quotaFailover.harnesses.kimi.activeAccount, "prod");
+  // No OAuth/session material leaked to the harness backend.
+  for (const r of kimiRouted) {
+    assert.equal(r.authorization.startsWith("Bearer kimi-"), true);
+  }
+  const daemonLog1 = readFileSync(join(tmpDir, "daemon.log"), "utf8");
+  assert.equal(daemonLog1.includes("kimi-dev-token"), false, "daemon log must never contain harness tokens");
+  assert.equal(daemonLog1.includes("agy-main-token"), false);
+
+  // 2. STRICT INVARIANT: while inference routes to other harnesses, RC and Artifacts stay
+  //    pinned to the configured Claude account ("personal").
+  const rcResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/environments/bridge",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(rcResp.statusCode, 200);
+  assert.equal(JSON.parse(rcResp.body).authSeen, "Bearer claude-pin-token");
+  const artResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/api/frame/deploy/direct",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: "{}",
+  });
+  assert.equal(artResp.statusCode, 200);
+  assert.equal(JSON.parse(artResp.body).authSeen, "Bearer claude-pin-token");
+  const artReadResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "GET",
+    path: "/api/frame/some-artifact",
+    headers: { Authorization: "Bearer session-tok" },
+  });
+  assert.equal(JSON.parse(artReadResp.body).authSeen, "Bearer claude-pin-token");
+
+  // 3. agy alias -> OpenAI protocol: full translation of tools/tool_result/tool_choice + JSON response.
+  const beforeAgy = agyReqs.length;
+  const agyResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({
+      model: "agy-pro",
+      max_tokens: 64,
+      temperature: 0.2,
+      system: "Be helpful.",
+      messages: [
+        { role: "user", content: "weather in Porto?" },
+        {
+          role: "assistant",
+          content: [
+            { type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Lisbon" } },
+            { type: "text", text: "Checking." },
+          ],
+        },
+        {
+          role: "user",
+          content: [
+            { type: "tool_result", tool_use_id: "call_1", content: "sunny" },
+            { type: "text", text: "and Porto?" },
+          ],
+        },
+      ],
+      tools: [{ name: "get_weather", description: "Get weather", input_schema: { type: "object", properties: { city: { type: "string" } } } }],
+      tool_choice: { type: "auto" },
+    }),
+  });
+  assert.equal(agyResp.statusCode, 200);
+  const agyRouted = agyReqs.slice(beforeAgy);
+  assert.equal(agyRouted.length, 1);
+  assert.equal(agyRouted[0].url, "/v1/chat/completions");
+  assert.equal(agyRouted[0].authorization, "Bearer agy-main-token");
+  const agyBody = JSON.parse(agyRouted[0].body);
+  assert.equal(agyBody.model, "gemini-3-pro");
+  assert.equal(agyBody.max_tokens, 64);
+  assert.equal(agyBody.temperature, 0.2);
+  assert.equal(agyBody.tool_choice, "auto");
+  assert.deepEqual(
+    agyBody.messages.map((m) => m.role),
+    ["system", "user", "assistant", "tool", "user"],
+  );
+  assert.equal(agyBody.messages[2].tool_calls[0].function.name, "get_weather");
+  assert.equal(agyBody.messages[2].tool_calls[0].function.arguments, '{"city":"Lisbon"}');
+  assert.equal(agyBody.messages[3].tool_call_id, "call_1");
+  assert.equal(agyBody.messages[3].content, "sunny");
+  assert.equal(agyBody.tools[0].type, "function");
+  assert.equal(agyBody.tools[0].function.parameters.properties.city.type, "string");
+  // Anthropic-shaped client response with tool_use + usage.
+  const agyClientBody = JSON.parse(agyResp.body);
+  assert.equal(agyClientBody.type, "message");
+  assert.equal(agyClientBody.stop_reason, "tool_use");
+  assert.deepEqual(agyClientBody.usage, { input_tokens: 9, output_tokens: 6 });
+  assert.deepEqual(agyClientBody.content, [{ type: "tool_use", id: "call_1", name: "get_weather", input: { city: "Porto" } }]);
+
+  // 4. agy SSE streaming: OpenAI chunks -> Anthropic SSE events end to end.
+  const sseResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json", Accept: "text/event-stream" },
+    body: JSON.stringify({ model: "agy/gemini-3-pro", stream: true, messages: [{ role: "user", content: "stream please" }] }),
+  });
+  assert.equal(sseResp.statusCode, 200);
+  assert.match(sseResp.headers["content-type"], /text\/event-stream/);
+  assert.match(sseResp.body, /event: message_start\ndata: \{"type":"message_start"/);
+  assert.match(sseResp.body, /"type":"text_delta","text":"streamed "/);
+  assert.match(sseResp.body, /"type":"text_delta","text":"answer"/);
+  assert.match(sseResp.body, /event: message_delta\ndata: \{"type":"message_delta","delta":\{"stop_reason":"end_turn"/);
+  assert.match(sseResp.body, /event: message_stop/);
+
+  // 5. /v1/models intercepted locally with the unified catalog (Anthropic shape).
+  const modelsResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "GET",
+    path: "/v1/models",
+    headers: { Authorization: "Bearer session-tok" },
+  });
+  assert.equal(modelsResp.statusCode, 200);
+  const modelsData = JSON.parse(modelsResp.body).data;
+  assert.deepEqual(
+    modelsData.map((m) => m.id).sort(),
+    ["agy/gemini-3-pro", "codex/gpt-5-codex", "kimi/kimi-k2-thinking"],
+  );
+  assert.equal(anthropicReqs.filter((r) => r.url.startsWith("/v1/models")).length, 0, "unified catalog must be served locally");
+
+  // 6. Authenticated control plane exposes the same catalog with harness metadata.
+  const ctrlModels = await localHttpJson(server.port, "GET", "/__personal_pin_models", null, {}, server.controlToken);
+  assert.equal(ctrlModels.statusCode, 200);
+  assert.equal(ctrlModels.json.ok, true);
+  assert.deepEqual(
+    ctrlModels.json.models.map((m) => m.id).sort(),
+    ["agy/gemini-3-pro", "codex/gpt-5-codex", "kimi/kimi-k2-thinking"],
+  );
+  assert.equal(ctrlModels.json.harnesses.find((h) => h.harness === "agy").protocol, "openai");
+  assert.equal(ctrlModels.json.harnesses.find((h) => h.harness === "codex").endpointConfigured, false);
+  assert.equal((await localHttpJson(server.port, "GET", "/__personal_pin_models")).statusCode, 401);
+  const snapStr = JSON.stringify(ctrlModels.json);
+  assert.equal(snapStr.includes("agy-main-token"), false);
+  assert.equal(snapStr.includes("kimi-dev-token"), false);
+
+  // 7. claude/<model> prefix strips the prefix and keeps normal Anthropic routing (failover pool).
+  const claudePrefixed = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude/claude-sonnet-4-6", messages: [] }),
+  });
+  assert.equal(claudePrefixed.statusCode, 200);
+  assert.equal(JSON.parse(claudePrefixed.body).authSeen, "Bearer claude-pin-token");
+
+  // 8. count_tokens on an OpenAI-protocol harness fails cleanly (HTTP 400, Anthropic error shape).
+  const countTok = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages/count_tokens",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "agy/gemini-3-pro", messages: [] }),
+  });
+  assert.equal(countTok.statusCode, 400);
+  assert.equal(JSON.parse(countTok.body).error.type, "request_not_supported");
+
+  // 9. Harness with a model catalog but no endpoint -> clean 503 configuration_error (no crash).
+  const noEndpoint = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "codex/gpt-5-codex", messages: [] }),
+  });
+  assert.equal(noEndpoint.statusCode, 503);
+  assert.equal(JSON.parse(noEndpoint.body).error.type, "configuration_error");
+
+  // 10. Non-prefixed inference still works (claude harness session routing via failover pool).
+  const plainResp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "claude-haiku-4-5", messages: [] }),
+  });
+  assert.equal(plainResp.statusCode, 200);
+
+  // 11. All kimi accounts exhausted -> last quota error replayed unchanged, each tried once.
+  kimiMode = "all_429";
+  const beforeAll = kimiReqs.length;
+  const all429 = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "kimi/kimi-k2-thinking", messages: [] }),
+  });
+  assert.equal(all429.statusCode, 429);
+  assert.deepEqual(JSON.parse(all429.body), { error: { type: "rate_limit", message: "kimi quota exhausted" } });
+  const allReqs = kimiReqs.slice(beforeAll);
+  assert.equal(allReqs.length, 1, "dev is still cooling down from step 1; only active prod is tried once");
+  assert.equal(allReqs[0].authorization, "Bearer kimi-prod-token");
+});
+
+test("multi-harness routing without --quota-failover: single candidate, quota error returned unchanged", async (t) => {
+  const tmpDir = mkdtempSync(join(tmpdir(), "personal-pin-mh-nofailover-"));
+  t.after(() => rmSync(tmpDir, { recursive: true, force: true }));
+
+  const pkiDir = join(tmpDir, "pki");
+  mkdirSync(pkiDir, { recursive: true });
+  const pki = createHarnessPki(pkiDir, ["api.anthropic.com", "mcp-proxy.anthropic.com", "kimi.harness.test"]);
+
+  const accountsRoot = join(tmpDir, "ai-harness-accounts");
+  mkdirSync(join(accountsRoot, "kimi", "dev", "credentials"), { recursive: true });
+  writeFileSync(join(accountsRoot, "kimi", "dev", "credentials", "kimi-code.json"), JSON.stringify({ access_token: "kimi-dev-token" }), { mode: 0o600 });
+  mkdirSync(join(accountsRoot, "kimi", "prod", "credentials"), { recursive: true });
+  writeFileSync(join(accountsRoot, "kimi", "prod", "credentials", "kimi-code.json"), JSON.stringify({ access_token: "kimi-prod-token" }), { mode: 0o600 });
+
+  const kimiReqs = [];
+  const kimiServer = https.createServer({ key: pki.serverKey, cert: pki.serverCert }, (req, res) => {
+    req.resume();
+    req.on("end", () => {
+      kimiReqs.push({ authorization: req.headers.authorization });
+      res.writeHead(429, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ error: { type: "rate_limit", message: "no failover allowed" } }));
+    });
+  });
+  await new Promise((resolve) => kimiServer.listen(0, "127.0.0.1", resolve));
+  const kimiPort = kimiServer.address().port;
+  t.after(() => {
+    kimiServer.closeAllConnections?.();
+    return new Promise((resolve) => kimiServer.close(resolve));
+  });
+
+  const server = await createPinServer(
+    { account: "default", email: "", port: 0, pinArtifacts: true, pinRc: true, upstreamDirect: true, quotaFailover: false },
+    {
+      certDir: join(tmpDir, "certs"),
+      caCertPath: pki.caCertPath,
+      caKeyPath: pki.caKeyPath,
+      upstreamCaCert: pki.caPem,
+      localConfig: {
+        harnesses: {
+          kimi: { endpoint: "https://kimi.harness.test/coding", protocol: "anthropic", accounts: ["dev", "prod"], models: [{ id: "k2" }] },
+        },
+      },
+      accountsRoot,
+      defaultCredsPath: join(tmpDir, "missing.json"),
+      configFile: null,
+      logFile: join(tmpDir, "daemon.log"),
+      disableUpstreamProxy: true,
+      upstreamHostMap: {
+        "api.anthropic.com": { host: "127.0.0.1", port: kimiPort, servername: "api.anthropic.com" },
+        "kimi.harness.test": { host: "127.0.0.1", port: kimiPort, servername: "kimi.harness.test" },
+      },
+    },
+  );
+  t.after(() => server.close());
+
+  const resp = await proxyHttpsRequest(server.port, pki.caPem, {
+    method: "POST",
+    path: "/v1/messages",
+    headers: { Authorization: "Bearer session-tok", "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "kimi/k2", messages: [] }),
+  });
+  assert.equal(resp.statusCode, 429);
+  assert.deepEqual(JSON.parse(resp.body), { error: { type: "rate_limit", message: "no failover allowed" } });
+  assert.equal(kimiReqs.length, 1, "without --quota-failover only one candidate is attempted");
+  assert.equal(server.healthSnapshot().multiHarness.byHarness.kimi, 1);
+});
+
+test("hooks/register.ts: /personal-pin sync-ai-harness validates and forwards flags, help/usage updated", async () => {
+  const h = createHookHarness({ targetAccount: "work", targetEmail: "work@example.com", proxyPort: 44118 });
+  await h.handlers.get("session.start")(h.$, {}, async () => ({}));
+  assert.match(h.registeredCommands[0]?.argumentHint || "", /\bsync-ai-harness\b/);
+
+  const okOut = await h.handlers.get("command.run")(h.$, {
+    args: "sync-ai-harness --accounts-root /tmp/demo-accounts --dry-run",
+  });
+  assert.deepEqual(h.runCalls.at(-1), [
+    "node",
+    "/plugin-root/bin/pin-daemon.mjs",
+    "sync-ai-harness",
+    "--accounts-root",
+    "/tmp/demo-accounts",
+    "--dry-run",
+  ]);
+  const bareOut = await h.handlers.get("command.run")(h.$, { args: "sync-ai-harness" });
+  assert.deepEqual(h.runCalls.at(-1), ["node", "/plugin-root/bin/pin-daemon.mjs", "sync-ai-harness"]);
+  assert.equal(bareOut.text, "[personal-pin] No response from daemon.");
+
+  const badOut = await h.handlers.get("command.run")(h.$, { args: "sync-ai-harness --bogus" });
+  assert.match(badOut.text, /Unsupported argument/);
+  const missingVal = await h.handlers.get("command.run")(h.$, { args: "sync-ai-harness --accounts-root" });
+  assert.match(missingVal.text, /Missing or invalid value for --accounts-root/);
+  const ctrlChars = await h.handlers.get("command.run")(h.$, { args: "sync-ai-harness --accounts-root /tmp/x\x7fy" });
+  assert.match(ctrlChars.text, /Missing or invalid value for --accounts-root/);
+
+  const runsBefore = h.runCalls.length;
+  const helpOut = await h.handlers.get("command.run")(h.$, { args: "help" });
+  assert.match(helpOut.text, /sync-ai-harness \[--accounts-root <dir>\]/);
+  assert.equal(h.runCalls.length, runsBefore);
+  assert.match(helpOut.text, /unified multi-harness model catalog/);
+});
+
+test("repo hygiene audit: zero PII, personal paths, or secret material in tracked sources", () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const FORBIDDEN_PATTERNS = [
+    { re: /\/home\/martil/i, label: "Omarchy home path" },
+    { re: /\/Users\/(?:user|flavio|martil)/i, label: "personal macOS path" },
+    { re: /martil@[a-z0-9.-]+\.[a-z]{2,}/i, label: "personal email" },
+    { re: /[a-z0-9._%+-]+@(gmail|hotmail|outlook|yahoo|proton(me)?|icloud|uol|terra)\.[a-z]{2,}/i, label: "consumer email provider" },
+    { re: /sk-(?:ant|proj|live)-[A-Za-z0-9_-]{8,}/, label: "API key prefix" },
+    { re: /gh[pousr]_[A-Za-z0-9]{20,}/, label: "GitHub token" },
+    { re: /xox[baprs]-[A-Za-z0-9-]{10,}/, label: "Slack token" },
+    { re: /AKIA[0-9A-Z]{16}/, label: "AWS access key" },
+    { re: /-----BEGIN (?:RSA |EC |OPENSSH |)PRIVATE KEY-----/, label: "private key block" },
+  ];
+  const SKIP_DIRS = new Set([".git", "node_modules", "docs"]);
+  const offenders = [];
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (SKIP_DIRS.has(entry.name)) continue;
+      const full = join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+        continue;
+      }
+      if (entry.isSymbolicLink()) continue;
+      const st = lstatSync(full);
+      if (!st.isFile() || st.size > 2 * 1024 * 1024) continue;
+      const rel = relative(repoRoot, full);
+      let text;
+      try {
+        text = readFileSync(full, "utf8");
+      } catch {
+        continue; // binary or unreadable: skip
+      }
+      for (const { re, label } of FORBIDDEN_PATTERNS) {
+        const m = re.exec(text);
+        if (m) offenders.push(`${rel}: ${label} (${m[0].slice(0, 60)})`);
+      }
+    }
+  };
+  walk(repoRoot);
+  assert.deepEqual(offenders, []);
+  // The generic example config must exist and stay placeholder-only.
+  const example = readFileSync(join(repoRoot, "config.example.yaml"), "utf8");
+  assert.match(example, /account-a/);
+  assert.equal(example.includes("martil"), false);
 });
