@@ -74,6 +74,12 @@
       "description": "Route /v1/environments/bridge, /v1/sessions, and /v2/session_ingress to the pinned account.",
       "default": true
     },
+    "quotaFailover": {
+      "type": "boolean",
+      "title": "Automatic Quota Failover",
+      "description": "When enabled, inference requests that hit HTTP 429 or rate_limit/quota_exceeded/usage_limit errors (or accounts already at 100% quota) automatically rotate to another connected account of the same harness, preserving the conversation body and pinning. Artifacts and Remote Control stay strictly pinned. Default off for backward compatibility.",
+      "default": false
+    },
     "inferenceUrl": {
       "type": "string",
       "title": "Custom Inference Endpoint URL",
