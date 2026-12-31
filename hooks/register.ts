@@ -52,7 +52,11 @@ const COMMAND_USAGE = [
   "  json                           Output machine-readable daemon health JSON",
   "  mode                           Show available artifact modes",
   "  mode <mode> | <mode>           Switch artifact mode live (all-to-one | all-to-all | one-to-one | read-only | block | off)",
-  "  models [options]               Discover or sync custom models to /model (--sync, --clear, --replace, --models, --behaves-as, --filter, --limit, --settings)",
+  "  models [options]               List the unified multi-harness model catalog or sync models to /model (--sync, --clear, --replace, --models, --behaves-as, --filter, --limit, --settings)",
+  "  accounts [--harness <harness>] List multi-harness account connections (agy, kimi, claude, codex)",
+  "  failover                       Show quota failover state, rotations, and resume hints",
+  "  sync-ai-harness [--accounts-root <dir>] [--config <path>] [--dry-run]",
+  "                                 Discover logged-in harness accounts and update the local YAML config (never writes secrets)",
   "  restart                        Restart the local daemon with current plugin settings",
   "  trust-ca                       Show the local CA path and trust instructions",
   "  rc                             Start Remote Control (/rc) on the pinned account",
@@ -66,6 +70,7 @@ type ParsedPluginConfig = {
   pinArtifacts: boolean;
   artifactReadFallback: boolean;
   pinRemoteControl: boolean;
+  quotaFailover: boolean;
   effectiveArtifactMode: string;
   inferenceUrl: string;
   inferenceModel: string;
@@ -199,6 +204,14 @@ export function formatStatusBadge(
     base = cfg.pinRemoteControl ? `${targetShort} · off (rc pinned)` : "off";
   } else {
     base = `${targetShort} · ${mode}`;
+  }
+
+  const failoverEnabled =
+    health?.quotaFailover && typeof health.quotaFailover === "object"
+      ? (health.quotaFailover as Record<string, unknown>).enabled === true
+      : false;
+  if (failoverEnabled) {
+    base = `${base} · fo:on`;
   }
 
   const ic = getInferenceCustomHealth(health);
@@ -439,6 +452,14 @@ export function parsePluginConfig(options: PluginOptions | undefined): ParsedPlu
   const pinArtifacts = options?.pinArtifacts !== false;
   const artifactReadFallback = options?.artifactReadFallback !== false;
   const pinRemoteControl = options?.pinRemoteControl !== false;
+  let quotaFailover = false;
+  if (options?.quotaFailover !== undefined) {
+    if (typeof options.quotaFailover !== "boolean") {
+      configErrors.push("quotaFailover must be a boolean.");
+    } else {
+      quotaFailover = options.quotaFailover;
+    }
+  }
   const effectiveArtifactMode =
     configuredArtifactMode === "read-only" || configuredArtifactMode === "block"
       ? configuredArtifactMode
@@ -525,6 +546,7 @@ export function parsePluginConfig(options: PluginOptions | undefined): ParsedPlu
     pinArtifacts,
     artifactReadFallback,
     pinRemoteControl,
+    quotaFailover,
     effectiveArtifactMode,
     inferenceUrl,
     inferenceModel,
@@ -645,6 +667,8 @@ function buildLifecycleArgs(
     cfg.artifactReadFallback ? "1" : "0",
     "--pin-rc",
     cfg.pinRemoteControl ? "1" : "0",
+    "--quota-failover",
+    cfg.quotaFailover ? "1" : "0",
   );
   if (cfg.effectiveArtifactMode !== "") {
     args.push("--artifact-mode", cfg.effectiveArtifactMode);
@@ -721,6 +745,37 @@ function parseModelsCommandArgs(tokens: readonly string[]): { args: string[]; er
     return {
       args: [],
       error: `[personal-pin] Unsupported argument "${sanitizeOneLine(tok)}" for /personal-pin models.`,
+    };
+  }
+  return { args: parsed };
+}
+
+const SYNC_HARNESS_BOOL_FLAGS = new Set(["--dry-run", "--json"]);
+const SYNC_HARNESS_VALUE_FLAGS = new Set(["--accounts-root", "--config"]);
+
+function parseSyncAiHarnessArgs(tokens: readonly string[]): { args: string[]; error?: string } {
+  const parsed: string[] = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const tok = tokens[i] || "";
+    if (CONTROL_CHARS_RE.test(tok)) {
+      return { args: [], error: "[personal-pin] sync-ai-harness arguments contain unsupported control characters." };
+    }
+    if (SYNC_HARNESS_BOOL_FLAGS.has(tok)) {
+      parsed.push(tok);
+      continue;
+    }
+    if (SYNC_HARNESS_VALUE_FLAGS.has(tok)) {
+      const nextTok = tokens[i + 1];
+      if (!nextTok || nextTok.startsWith("-") || CONTROL_CHARS_RE.test(nextTok)) {
+        return { args: [], error: `[personal-pin] Missing or invalid value for ${tok}.` };
+      }
+      parsed.push(tok, nextTok);
+      i += 1;
+      continue;
+    }
+    return {
+      args: [],
+      error: `[personal-pin] Unsupported argument "${sanitizeOneLine(tok)}" for /personal-pin sync-ai-harness.`,
     };
   }
   return { args: parsed };
@@ -960,7 +1015,8 @@ export const register: Register = (on, options) => {
     await $.command.register({
       name: "personal-pin",
       description: `Status and control for pinned Artifacts and Remote Control (/rc) on ${cfg.targetLabel}`,
-      argumentHint: "[status|setup|mode|all-to-one|all-to-all|one-to-one|read-only|block|off|models|rc|restart|trust-ca|json|help]",
+      argumentHint:
+        "[status|setup|mode|all-to-one|all-to-all|one-to-one|read-only|block|off|models|accounts|failover|sync-ai-harness|rc|restart|trust-ca|json|help]",
     });
 
     if (cfg.configError) {
@@ -1062,10 +1118,29 @@ export const register: Register = (on, options) => {
     const rawArgs = (event.args || "status").trim();
     const parts = rawArgs.split(/\s+/).filter(Boolean);
     const headRaw = (parts[0] || "status").toLowerCase();
-    if (headRaw !== "models" && parts.some((token) => token.startsWith("-"))) {
+    const allowsFlags = headRaw === "models" || headRaw === "accounts" || headRaw === "sync-ai-harness";
+    if (!allowsFlags && parts.some((token) => token.startsWith("-"))) {
       return {
         text: `[personal-pin] CLI flags starting with "-" are not allowed in /personal-pin. Use positional subcommands only.\n\n${COMMAND_USAGE}`,
       };
+    }
+    if (headRaw === "accounts") {
+      const tokens = parts.slice(1);
+      if (tokens.some((token) => token.startsWith("-") && token !== "--harness")) {
+        return {
+          text: `[personal-pin] Unsupported flag for /personal-pin accounts (only --harness <agy|kimi|claude|codex> is allowed).\n\n${COMMAND_USAGE}`,
+        };
+      }
+      const harnessIdx = tokens.indexOf("--harness");
+      if (harnessIdx !== -1 && (harnessIdx + 1 >= tokens.length || tokens[harnessIdx + 1]?.startsWith("-"))) {
+        return { text: `[personal-pin] Missing or invalid value for --harness.\n\n${COMMAND_USAGE}` };
+      }
+      if (harnessIdx === -1 && tokens.length > 0) {
+        return { text: `[personal-pin] Unexpected extra arguments after "accounts".\n\n${COMMAND_USAGE}` };
+      }
+      if (tokens.length > 2) {
+        return { text: `[personal-pin] Unexpected extra arguments after --harness value.\n\n${COMMAND_USAGE}` };
+      }
     }
     if (headRaw === "help") {
       if (parts.length > 1) {
@@ -1147,6 +1222,30 @@ export const register: Register = (on, options) => {
       const modelsArgs = ["models", ...parsedModels.args, "--port", String(cfg.proxyPort)];
       appendInferenceFlags(modelsArgs, resolvedInference);
       return runTextCommand($, runtimeState, "models", modelsArgs);
+    }
+
+    if (headRaw === "sync-ai-harness") {
+      const parsedSync = parseSyncAiHarnessArgs(parts.slice(1));
+      if (parsedSync.error) {
+        return { text: `${parsedSync.error}\n\n${COMMAND_USAGE}` };
+      }
+      return runTextCommand($, runtimeState, "sync-ai-harness", ["sync-ai-harness", ...parsedSync.args]);
+    }
+
+    if (headRaw === "accounts" || headRaw === "failover") {
+      if (cfg.configError) {
+        return { text: `[personal-pin] Invalid plugin configuration: ${cfg.configError}` };
+      }
+      if (headRaw === "failover" && parts.length > 1) {
+        return { text: `[personal-pin] Unexpected extra arguments after "failover".\n\n${COMMAND_USAGE}` };
+      }
+      const subArgs = [headRaw];
+      const harnessIdx = parts.indexOf("--harness");
+      if (harnessIdx !== -1 && parts[harnessIdx + 1]) {
+        subArgs.push("--harness", parts[harnessIdx + 1]);
+      }
+      subArgs.push("--port", String(cfg.proxyPort));
+      return runTextCommand($, runtimeState, headRaw, subArgs);
     }
 
     if (
